@@ -1,0 +1,84 @@
+map_file: ../maps/lab_clean.yaml
+frame_id: map
+zones:
+  phong_lab:
+    id: 1
+    name: Phong Lab (goc duoi-trai)
+    x: -14.0
+    y: 0.43
+    yaw: 0.0
+    pixel:
+    - 118
+    - 438
+  sanh_giua:
+    id: 2
+    name: Sanh Giua (khu trung tam)
+    x: -4.4
+    y: 6.33
+    yaw: 0.0
+    pixel:
+    - 310
+    - 320
+  hanh_lang_trai_1:
+    id: 3
+    name: Hanh Lang Trai (phia tren)
+    x: -8.5
+    y: 18.58
+    yaw: -1.57
+    pixel:
+    - 228
+    - 75
+  hanh_lang_trai_2:
+    id: 4
+    name: Hanh Lang Trai (phia duoi)
+    x: -8.15
+    y: -5.17
+    yaw: 1.57
+    pixel:
+    - 235
+    - 550
+  hanh_lang_tren:
+    id: 5
+    name: Hanh Lang Ngang Tren
+    x: -1.15
+    y: 14.08
+    yaw: 0.0
+    pixel:
+    - 375
+    - 165
+  goc_tren_phai:
+    id: 6
+    name: Cuoi Hanh Lang Tren Phai
+    x: 11.35
+    y: 14.58
+    yaw: 3.14
+    pixel:
+    - 625
+    - 155
+  hanh_lang_phai:
+    id: 7
+    name: Hanh Lang Doc Phai
+    x: 4.6
+    y: 8.58
+    yaw: -1.57
+    pixel:
+    - 490
+    - 275
+  sanh_ngoai:
+    id: 8
+    name: Phong Lon Goc Duoi Phai
+    x: 9.1
+    y: -0.67
+    yaw: 0.0
+    pixel:
+    - 580
+    - 460
+  khu_bao_ve:
+    id: 9
+    name: Goc Duoi Hanh Lang Phai
+    x: 4.85
+    y: -3.67
+    yaw: 1.57
+    pixel:
+    - 495
+    - 520

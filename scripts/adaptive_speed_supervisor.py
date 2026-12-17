@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""
+Block 3 — Real-Robot Adaptive-Speed Human-Guiding Supervisor for Nav2 (TurtleBot 4).
+
+Connects Block 2B (fused_human_tracker.py -> /human/relative_state) with the 4
+interchangeable adaptive controllers in adaptive_controllers.py (FF-P, Fuzzy, SFM, MPC)
+and modulates Nav2's speed in real time via /speed_limit (nav2_msgs/msg/SpeedLimit).
+
+Key Real-Robot Safety Details:
+  1. In Nav2 DWB, SpeedLimit(speed_limit=0.0, percentage=False) means NO SPEED LIMIT
+     (full speed!). Therefore, to STOP & WAIT safely, this node sends speed_limit=0.001
+     (below min_x_velocity_threshold so the robot stands still smoothly without cancelling
+     the Nav2 goal).
+  2. Proxemics FSM with hysteresis:
+       - GUIDING           : tracks target distance d* (default 1.6 m) & matches human pace
+       - OCCLUDED_YIELD    : passerby crossing -> smoothly caps speed at 0.10 m/s
+       - WAIT_HUMAN_STOPPED: human stopped -> brakes smoothly to 0.001 m/s
+       - WAIT_HUMAN_LOST   : human > d_lost (3.0 m) or lost -> holds until d < d_resume (2.2 m)
+       - IDLE_WAIT_LOCK    : waiting for target lock before moving (unless --free-when-unlocked)
+  3. Automatically logs real-world trial metrics to CSV in robot_navigation/logs/ for
+     plotting & comparing FF-P vs Fuzzy vs SFM vs MPC in the thesis report.
+"""
+
+import argparse
+import csv
+import datetime
+import json
+import math
+import os
+import sys
+import time
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from rclpy.time import Time
+
+from builtin_interfaces.msg import Duration as RosDuration
+from geometry_msgs.msg import Twist
+from nav2_msgs.msg import SpeedLimit
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import Float32MultiArray, String
+from tf2_ros import Buffer, TransformListener
+
+try:
+    from irobot_create_msgs.msg import AudioNote, AudioNoteVector
+    HAS_CREATE_AUDIO = True
+except ImportError:
+    HAS_CREATE_AUDIO = False
+
+SCRIPTS_DIR = os.path.dirname(os.path.realpath(__file__))
+REPO_DIR = os.path.dirname(SCRIPTS_DIR)
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+from adaptive_controllers import create_controller  # noqa: E402
+
+
+DEFAULT_LOG_DIR = os.path.join(REPO_DIR, 'logs')
+# Nav2 DWB treats 0.0 as "unlimited"; 0.001 m/s cleanly holds the robot at standstill.
+NAV2_HOLD_EPSILON = 0.001
+
+
+def euler_from_quaternion(q) -> float:
+    siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+    cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
+def normalize_angle(a: float) -> float:
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+class AdaptiveSpeedSupervisor(Node):
+    def __init__(self, args):
+        super().__init__('adaptive_speed_supervisor')
+        self.args = args
+
+        self.controller_type = args.controller.strip().lower()
+        self.target_dist = float(args.target_dist)
+        self.close_pull_dist = float(args.close_pull_dist)
+        self.lost_dist = float(args.lost_dist)
+        self.resume_dist = float(args.resume_dist)
+        self.max_speed = float(args.max_speed)
+        self.max_accel = float(args.max_accel)
+        self.max_decel = float(args.max_decel)
+        self.kp_dist = float(args.kp_dist)
+        self.occluded_cap = float(args.occluded_cap)
+        self.front_stop_dist = float(args.front_stop_dist)
+        self.enable_camera_align = not bool(args.no_camera_align)
+        self.align_start_deg = float(args.align_start_deg)
+        self.align_stop_deg = float(args.align_stop_deg)
+        self.align_max_yaw = float(args.align_max_yaw)
+        self.enable_audio_alert = (not bool(args.no_audio_alert)) and HAS_CREATE_AUDIO
+        self.far_alert_dist = float(args.far_alert_dist)
+        self.far_alert_sec = float(args.far_alert_sec)
+        self.alert_repeat_sec = float(args.alert_repeat_sec)
+        self.free_when_unlocked = bool(args.free_when_unlocked)
+        self.rate_hz = float(args.rate_hz)
+
+        self.controller = self._build_controller(self.controller_type)
+
+        # Latest sensor & tracker state
+        self.dist = 0.0
+        self.rel_angle = math.pi
+        self.human_v = 0.0
+        self.robot_v = 0.0
+        self.is_visible = False
+        self.last_human_rx_mono = 0.0
+
+        self.tracker_mode = 'WAITING_LOCK'
+        self.front_obs_dist = 10.0
+        self.min_surround_dist = 10.0
+
+        # LiDAR TF (fallback TurtleBot 4 Standard: yaw=+90 deg)
+        self.lidar_tyaw = math.pi / 2.0
+        self.tf_resolved = False
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+        # FSM state
+        self.fsm_state = 'IDLE_WAIT_LOCK'
+        self.waiting_for_resume = False
+        self.lost_since_mono = None
+        self.aligning_camera = False
+        self.audio_armed = True
+        self.far_wait_since_mono = None
+        self.far_wait_ref_dist = None
+        self.last_alert_mono = 0.0
+        self.alert_active = False
+        self.alert_count = 0
+        self.last_cmd_v = 0.0
+        self.last_step_mono = time.monotonic()
+        self.start_mono = self.last_step_mono
+        self._last_log_mono = 0.0
+
+        # CSV Logger for thesis evaluation
+        self.csv_file = None
+        self.csv_writer = None
+        self.csv_path = ''
+        if not args.no_log:
+            os.makedirs(args.log_dir, exist_ok=True)
+            ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+            self.csv_path = os.path.join(args.log_dir, f'real_guiding_{self.controller_type}_{ts}.csv')
+            self.csv_file = open(self.csv_path, 'w', newline='', encoding='utf-8')
+            self.csv_writer = csv.writer(self.csv_file)
+            self.csv_writer.writerow([
+                'time_sec', 'controller', 'fsm_state', 'tracker_mode',
+                'dist_m', 'target_dist_m', 'dist_error_m',
+                'human_v_mps', 'robot_v_mps', 'v_cmd_mps',
+                'front_obs_m', 'is_visible',
+            ])
+
+        qos_sensor = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+        )
+
+        # Subscribers
+        self.sub_human = self.create_subscription(
+            Float32MultiArray, '/human/relative_state', self._on_human_state, 10
+        )
+        self.sub_tracker_status = self.create_subscription(
+            String, '/fused_tracker/status', self._on_tracker_status, 10
+        )
+        self.sub_scan = self.create_subscription(
+            LaserScan, '/scan', self._on_scan, qos_sensor
+        )
+        self.sub_odom = self.create_subscription(
+            Odometry, '/odom', self._on_odom, qos_sensor
+        )
+        self.sub_switch = self.create_subscription(
+            String, '/adaptive_guiding/set_controller', self._on_switch_controller, 10
+        )
+        self.sub_goto_zone = self.create_subscription(
+            String, '/goto_zone', self._on_goto_zone, 10
+        )
+
+        # Publishers (ALIGN_CAMERA rotates cleanly via high-priority /cmd_vel_align -> cmd_vel_mux)
+        self.pub_speed_limit = self.create_publisher(SpeedLimit, '/speed_limit', 10)
+        self.pub_cmd_vel = self.create_publisher(Twist, '/cmd_vel_align', 10)
+        self.pub_status = self.create_publisher(String, '/adaptive_guiding/status', 10)
+        self.pub_audio = self.create_publisher(AudioNoteVector, '/cmd_audio', 10) if HAS_CREATE_AUDIO else None
+
+        self.timer = self.create_timer(1.0 / self.rate_hz, self._control_step)
+
+        print('\n====== BLOCK 3: ADAPTIVE SPEED SUPERVISOR (NAV2) ======', flush=True)
+        print(f'  Bo dieu khien : {self.controller.name} ({self.controller_type})', flush=True)
+        print(f'  Khoang cach d*: {self.target_dist:.2f} m | d_lost={self.lost_dist:.2f} m | d_resume={self.resume_dist:.2f} m', flush=True)
+        print(f'  Toc do toi da : {self.max_speed:.2f} m/s | accel={self.max_accel:.2f} | decel={self.max_decel:.2f} m/s^2', flush=True)
+        print(
+            f'  Coi canh bao  : {"BAT" if self.enable_audio_alert else "TAT"} '
+            f'(d >= {self.far_alert_dist:.1f}m & doi > {self.far_alert_sec:.1f}s -> /cmd_audio)',
+            flush=True,
+        )
+        print(f'  Che do khoa   : {"Tu do khi chua khoa" if self.free_when_unlocked else "Doi khoa nguoi moi di (an toan)"}', flush=True)
+        if self.csv_path:
+            print(f'  Log danh gia  : {self.csv_path}', flush=True)
+        print('  Doi thuat toan truc tiep:', flush=True)
+        print("    ros2 topic pub --once /adaptive_guiding/set_controller std_msgs/msg/String \"{data: 'fuzzy'}\"", flush=True)
+        print('=======================================================\n', flush=True)
+
+    def _build_controller(self, ctype: str):
+        kwargs = dict(
+            target_dist=self.target_dist,
+            lost_dist=self.lost_dist,
+            max_speed=self.max_speed,
+            min_speed=0.0,
+            max_accel=self.max_accel,
+            max_decel=self.max_decel,
+        )
+        if ctype == 'ffp':
+            kwargs['kp_dist'] = self.kp_dist
+        return create_controller(ctype, **kwargs)
+
+    def _on_switch_controller(self, msg: String):
+        new_type = msg.data.strip().lower()
+        if new_type not in ('ffp', 'fuzzy', 'sfm', 'mpc'):
+            self.get_logger().warn(f"Bo dieu khien khong hop le '{new_type}' (chon: ffp, fuzzy, sfm, mpc)")
+            return
+        self.controller_type = new_type
+        self.controller = self._build_controller(new_type)
+        self.controller.reset(self.last_cmd_v)
+        self.get_logger().info(f'>>> Da chuyen bo dieu khien sang: {self.controller.name} ({new_type})')
+
+    def _on_goto_zone(self, msg: String):
+        cmd = msg.data.strip().lower()
+        if cmd == 'cancel':
+            self.audio_armed = False
+            self._reset_far_alert()
+            self.get_logger().info('[ALERT] Da nhan lenh cancel -> tam tat coi canh bao cho den chuyen di moi.')
+        elif cmd:
+            self.audio_armed = True
+
+    def _on_human_state(self, msg: Float32MultiArray):
+        if len(msg.data) < 5:
+            return
+        self.dist = float(msg.data[0])
+        self.rel_angle = float(msg.data[1])
+        self.human_v = max(0.0, float(msg.data[2]))
+        if abs(float(msg.data[3])) > 1e-4:
+            self.robot_v = abs(float(msg.data[3]))
+        self.is_visible = float(msg.data[4]) > 0.5
+        self.last_human_rx_mono = time.monotonic()
+
+    def _on_tracker_status(self, msg: String):
+        try:
+            d = json.loads(msg.data)
+            self.tracker_mode = str(d.get('mode', self.tracker_mode))
+        except Exception:
+            pass
+
+    def _on_odom(self, msg: Odometry):
+        self.robot_v = abs(float(msg.twist.twist.linear.x))
+
+    def _on_scan(self, msg: LaserScan):
+        if not self.tf_resolved and msg.header.frame_id:
+            try:
+                tf = self.tf_buffer.lookup_transform('base_link', msg.header.frame_id, Time())
+                self.lidar_tyaw = euler_from_quaternion(tf.transform.rotation)
+                self.tf_resolved = True
+            except Exception:
+                pass
+
+        # Compute minimum obstacle distance in narrow forward +/- 18 deg cone (base_link)
+        # AND 360-deg minimum clearance for safe in-place rear-camera alignment rotation.
+        min_front = 10.0
+        min_all = 10.0
+        angle = msg.angle_min
+        half_cone = math.radians(18.0)
+        for r in msg.ranges:
+            if math.isfinite(r) and msg.range_min <= r <= msg.range_max:
+                if r < min_all:
+                    min_all = r
+                theta_b = normalize_angle(angle + self.lidar_tyaw)
+                if abs(theta_b) <= half_cone and r < min_front:
+                    min_front = r
+            angle += msg.angle_increment
+        self.front_obs_dist = min_front
+        self.min_surround_dist = min_all
+
+    def _publish_nav2_speed(self, v_cmd: float, unlimited: bool = False):
+        msg = SpeedLimit()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.percentage = False
+        if unlimited:
+            msg.speed_limit = 0.0  # Nav2 convention: 0.0 removes limit
+        else:
+            # Never send 0.0 when trying to stop! Use tiny positive epsilon.
+            msg.speed_limit = float(max(NAV2_HOLD_EPSILON, min(self.max_speed, v_cmd)))
+        self.pub_speed_limit.publish(msg)
+
+    def _publish_align_rotation(self, rear_err_rad: float):
+        """
+        Gently rotate robot in place so the REAR camera (-X) aims directly at the person.
+        Right-hand rule verification:
+          - Person at rear-left (+135 deg): rear_err = 135 - 180 = -45 deg < 0 -> wz < 0 (CW) swings rear left!
+          - Person at rear-right (-135 deg): rear_err = -135 - 180 = +45 deg > 0 -> wz > 0 (CCW) swings rear right!
+        """
+        tw = Twist()
+        if self.min_surround_dist >= 0.28:
+            wz = max(-self.align_max_yaw, min(self.align_max_yaw, 0.9 * rear_err_rad))
+            if abs(wz) < 0.12:
+                wz = math.copysign(0.12, rear_err_rad)
+            tw.angular.z = float(wz)
+        self.pub_cmd_vel.publish(tw)
+
+    def _stop_align_rotation(self):
+        if self.aligning_camera:
+            self.aligning_camera = False
+            self.pub_cmd_vel.publish(Twist())
+
+    def _reset_far_alert(self):
+        self.far_wait_since_mono = None
+        self.far_wait_ref_dist = None
+        self.alert_active = False
+
+    def _play_far_warning_beep(self, wait_sec: float, visible: bool):
+        self.alert_count += 1
+        self.alert_active = True
+        if self.enable_audio_alert and self.pub_audio is not None:
+            msg = AudioNoteVector()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.append = False
+            # Crisp two-tone attention chime ("bip-BIP!") on Create 3 speaker
+            msg.notes = [
+                AudioNote(frequency=880, max_runtime=RosDuration(sec=0, nanosec=180_000_000)),
+                AudioNote(frequency=1175, max_runtime=RosDuration(sec=0, nanosec=220_000_000)),
+            ]
+            self.pub_audio.publish(msg)
+        dist_str = f'{self.dist:.2f}m' if visible else 'MAT TAM NHIN'
+        self.get_logger().warn(
+            f'[ALERT #{self.alert_count}] Nguoi o qua xa ({dist_str}) va khong tien lai gan '
+            f'qua {wait_sec:.1f}s -> Phat coi canh bao (/cmd_audio)!'
+        )
+
+    def _update_far_wait_alert(self, now: float, visible: bool):
+        # Re-arm automatically whenever unlocked so next lock has audio alert ready
+        if self.fsm_state in ('IDLE_WAIT_LOCK', 'FREE_NAV2'):
+            self.audio_armed = True
+            self._reset_far_alert()
+            return
+
+        waiting_because_far = (
+            self.audio_armed
+            and (self.fsm_state not in ('FRONT_YIELD', 'CLOSE_PULL_AWAY'))
+            and (self.last_cmd_v <= 0.03)
+            and (self.waiting_for_resume or (not visible) or (self.dist >= self.far_alert_dist))
+        )
+        if not waiting_because_far:
+            self._reset_far_alert()
+            return
+
+        if self.far_wait_since_mono is None:
+            self.far_wait_since_mono = now
+            self.far_wait_ref_dist = self.dist if visible else 99.0
+            self.alert_active = False
+            return
+
+        # If the person actively approaches by >= 18 cm, reset the 3s countdown so we don't beep at them
+        if visible:
+            if self.far_wait_ref_dist is None or self.dist > self.far_wait_ref_dist + 0.10:
+                # Person moved even farther away: update reference WITHOUT resetting countdown
+                self.far_wait_ref_dist = self.dist
+            elif self.dist <= self.far_wait_ref_dist - 0.18:
+                # Person clearly stepped closer -> reset countdown and stay quiet
+                self.far_wait_ref_dist = self.dist
+                self.far_wait_since_mono = now
+                self.alert_active = False
+                return
+
+        wait_elapsed = now - self.far_wait_since_mono
+        if wait_elapsed >= self.far_alert_sec:
+            if (now - self.last_alert_mono) >= self.alert_repeat_sec:
+                self.last_alert_mono = now
+                self._play_far_warning_beep(wait_elapsed, visible)
+
+    def _control_step(self):
+        now = time.monotonic()
+        dt = max(0.02, min(0.3, now - self.last_step_mono))
+        self.last_step_mono = now
+
+        tracker_fresh = (self.last_human_rx_mono > 0.0) and ((now - self.last_human_rx_mono) <= 1.2)
+        visible = tracker_fresh and self.is_visible
+        rear_err = normalize_angle(self.rel_angle - math.pi)
+        rear_err_deg = abs(math.degrees(rear_err))
+
+        # 1. Handle unlocked / no tracker state
+        if (not tracker_fresh) or self.tracker_mode == 'WAITING_LOCK':
+            self._stop_align_rotation()
+            if self.free_when_unlocked:
+                self.fsm_state = 'FREE_NAV2'
+                self.last_cmd_v = self.max_speed
+                self._publish_nav2_speed(self.max_speed, unlimited=True)
+            else:
+                self.fsm_state = 'IDLE_WAIT_LOCK'
+                self.last_cmd_v = self.controller.brake_to_zero(dt)
+                self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
+            self._emit_telemetry(now, visible=False)
+            return
+
+        # 2. Front pedestrian / sudden obstacle safety yield
+        if self.front_obs_dist < self.front_stop_dist:
+            self._stop_align_rotation()
+            self.fsm_state = 'FRONT_YIELD'
+            self.last_cmd_v = self.controller.brake_to_zero(dt)
+            self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
+            self._emit_telemetry(now, visible=visible)
+            return
+
+        # 3. Hysteresis LOST / RESUME protection with 0.6s debounce
+        if (not visible) or (self.dist > self.lost_dist):
+            if self.lost_since_mono is None:
+                self.lost_since_mono = now
+            if (now - self.lost_since_mono) >= 0.6:
+                self.waiting_for_resume = True
+        else:
+            self.lost_since_mono = None
+
+        if self.waiting_for_resume:
+            if visible and self.dist <= self.resume_dist:
+                self.waiting_for_resume = False
+                self._stop_align_rotation()
+                self.get_logger().info(f'[FSM] Nguoi da tien lai gan ({self.dist:.2f}m) -> Tiep tuc dan duong!')
+            else:
+                self.last_cmd_v = self.controller.brake_to_zero(dt)
+                self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
+                # While waiting, if LiDAR sees the person off to the side, rotate rear camera toward them!
+                if self.enable_camera_align and visible and rear_err_deg > self.align_start_deg:
+                    self.aligning_camera = True
+                    self.fsm_state = 'ALIGN_CAMERA'
+                    self._publish_align_rotation(rear_err)
+                elif self.aligning_camera and visible and rear_err_deg > self.align_stop_deg:
+                    self.fsm_state = 'ALIGN_CAMERA'
+                    self._publish_align_rotation(rear_err)
+                else:
+                    self._stop_align_rotation()
+                    self.fsm_state = (
+                        'WAIT_RECONFIRM'
+                        if self.tracker_mode == 'OCCLUDED_WAIT_RECONFIRM'
+                        else 'WAIT_HUMAN_LOST'
+                    )
+                self._emit_telemetry(now, visible=visible)
+                return
+
+        # 4. Occlusion / Stranger Blocking Guard (HIGH PRIORITY — checked BEFORE CLOSE_PULL_AWAY!):
+        #    When a stranger/passerby crosses or stands directly in front of the follower,
+        #    STOP & WAIT to re-confirm the real follower instead of driving away to the goal!
+        if self.tracker_mode in ('OCCLUDED_COAST', 'OCCLUDED_WAIT_RECONFIRM'):
+            self._stop_align_rotation()
+            self.fsm_state = 'WAIT_RECONFIRM'
+            self.last_cmd_v = self.controller.brake_to_zero(dt)
+            self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
+            self._emit_telemetry(now, visible=False)
+            return
+
+        # 5. CLOSE-RANGE PULL-AWAY:
+        #    When the REAL follower walks TOO CLOSE (< close_pull_dist, e.g. 1.15m),
+        #    SPEED UP smoothly toward max_speed to pull away back into ideal camera range (d* = 1.5m)!
+        if visible and self.dist < self.close_pull_dist:
+            self._stop_align_rotation()
+            self.fsm_state = 'CLOSE_PULL_AWAY'
+            closeness = max(0.0, self.target_dist - self.dist)
+            v_desired = min(self.max_speed, max(self.human_v, 0.22) + 0.45 * closeness)
+            self.last_cmd_v = self.controller.apply_slew_limit(v_desired, dt)
+            self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
+            self._emit_telemetry(now, visible=visible)
+            return
+
+        # 6. Active rear-camera alignment when human is stopped/waiting off to the side
+        if self.human_v < 0.06 and self.dist >= self.target_dist - 0.05:
+            self.last_cmd_v = self.controller.brake_to_zero(dt)
+            self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
+            if self.enable_camera_align and visible and (
+                rear_err_deg > self.align_start_deg
+                or (self.aligning_camera and rear_err_deg > self.align_stop_deg)
+            ):
+                self.aligning_camera = True
+                self.fsm_state = 'ALIGN_CAMERA'
+                self._publish_align_rotation(rear_err)
+            else:
+                self._stop_align_rotation()
+                self.fsm_state = 'WAIT_HUMAN_STOPPED'
+            self._emit_telemetry(now, visible=visible)
+            return
+
+        # 7. Normal Adaptive Guiding (FF-P / Fuzzy / SFM / MPC)
+        #    If person walked far off to the side (> align_start_deg) while robot is nearly stopped,
+        #    briefly rotate rear camera toward them so Camera Re-ID re-locks before accelerating!
+        if self.enable_camera_align and visible and self.tracker_mode == 'LIDAR_CORNER_BRIDGE' and self.robot_v < 0.05:
+            if rear_err_deg > self.align_start_deg or (self.aligning_camera and rear_err_deg > self.align_stop_deg):
+                self.aligning_camera = True
+                self.fsm_state = 'ALIGN_CAMERA'
+                self.last_cmd_v = self.controller.brake_to_zero(dt)
+                self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
+                self._publish_align_rotation(rear_err)
+                self._emit_telemetry(now, visible=visible)
+                return
+
+        self._stop_align_rotation()
+        self.fsm_state = 'GUIDING'
+        startup_nudge = (self.dist < self.target_dist - 0.10) and (self.robot_v < 0.05)
+        v_cmd = self.controller.compute(
+            dist=self.dist,
+            human_v=self.human_v,
+            robot_v=self.robot_v,
+            front_obs_dist=self.front_obs_dist,
+            dt=dt,
+            startup_nudge=startup_nudge,
+        )
+        if v_cmd < 0.03:
+            v_cmd = 0.0
+        self.last_cmd_v = v_cmd
+        self._publish_nav2_speed(v_cmd, unlimited=False)
+        self._emit_telemetry(now, visible=visible)
+
+    def _emit_telemetry(self, now: float, visible: bool):
+        self._update_far_wait_alert(now, visible)
+        t_rel = now - self.start_mono
+        dist_err = self.dist - self.target_dist if visible else 0.0
+
+        status = {
+            'controller': self.controller_type,
+            'fsm_state': self.fsm_state,
+            'tracker_mode': self.tracker_mode,
+            'dist_m': round(self.dist, 3),
+            'target_dist_m': self.target_dist,
+            'dist_error_m': round(dist_err, 3),
+            'human_v_mps': round(self.human_v, 3),
+            'robot_v_mps': round(self.robot_v, 3),
+            'v_cmd_mps': round(self.last_cmd_v, 3),
+            'front_obs_m': round(self.front_obs_dist, 3),
+            'is_visible': visible,
+            'audio_alert': self.alert_active,
+            'alert_count': self.alert_count,
+        }
+        smsg = String()
+        smsg.data = json.dumps(status)
+        self.pub_status.publish(smsg)
+
+        if self.csv_writer is not None:
+            self.csv_writer.writerow([
+                f'{t_rel:.3f}', self.controller_type, self.fsm_state, self.tracker_mode,
+                f'{self.dist:.3f}', f'{self.target_dist:.2f}', f'{dist_err:.3f}',
+                f'{self.human_v:.3f}', f'{self.robot_v:.3f}', f'{self.last_cmd_v:.3f}',
+                f'{self.front_obs_dist:.3f}', 1 if visible else 0,
+            ])
+
+        if now - self._last_log_mono >= 1.0:
+            self._last_log_mono = now
+            self.get_logger().info(
+                f'[{self.controller.name:5s} | {self.fsm_state:18s}] '
+                f'd={self.dist:.2f}m (d*={self.target_dist:.1f}) | '
+                f'v_h={self.human_v:.2f} | v_r={self.robot_v:.2f} -> speed_limit={self.last_cmd_v:.2f} m/s | '
+                f'obs={self.front_obs_dist:.2f}m'
+            )
+
+    def restore_nav2_default_speed(self):
+        try:
+            self._publish_nav2_speed(0.0, unlimited=True)
+        except Exception:
+            pass
+
+    def destroy_node(self):
+        self._stop_align_rotation()
+        self.restore_nav2_default_speed()
+        if self.csv_file is not None:
+            self.csv_file.flush()
+            self.csv_file.close()
+            print(f'\n[LOG] Da luu du lieu thuc nghiem tai: {self.csv_path}', flush=True)
+        super().destroy_node()
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Block 3: Real-Robot Adaptive-Speed Nav2 Supervisor.')
+    parser.add_argument('--controller', default='ffp', choices=['ffp', 'fuzzy', 'sfm', 'mpc'],
+                        help='Adaptive controller algorithm (default: ffp)')
+    parser.add_argument('--target-dist', type=float, default=1.5,
+                        help='Desired following distance d* in meters where camera frames person well (default: 1.5)')
+    parser.add_argument('--close-pull-dist', type=float, default=1.15,
+                        help='Distance (m) below which robot speeds up to pull back into camera range (default: 1.15)')
+    parser.add_argument('--lost-dist', type=float, default=3.2,
+                        help='Distance threshold d_lost to halt and wait (default: 3.2)')
+    parser.add_argument('--resume-dist', type=float, default=2.4,
+                        help='Hysteresis distance d_resume to resume guiding (default: 2.4)')
+    parser.add_argument('--max-speed', type=float, default=0.30,
+                        help='Max safe TurtleBot 4 guiding speed in m/s (default: 0.30)')
+    parser.add_argument('--max-accel', type=float, default=0.40,
+                        help='Max acceleration m/s^2 (default: 0.40)')
+    parser.add_argument('--max-decel', type=float, default=0.70,
+                        help='Max braking deceleration m/s^2 (default: 0.70)')
+    parser.add_argument('--kp-dist', type=float, default=0.28,
+                        help='Proportional distance gain for FF-P (default: 0.28)')
+    parser.add_argument('--occluded-cap', type=float, default=0.14,
+                        help='Speed cap (m/s) when passerby occludes target (default: 0.14)')
+    parser.add_argument('--front-stop-dist', type=float, default=0.32,
+                        help='Emergency front collision yield distance in meters (default: 0.32)')
+    parser.add_argument('--no-camera-align', action='store_true',
+                        help='Disable automatic in-place rear-camera alignment toward person')
+    parser.add_argument('--align-start-deg', type=float, default=22.0,
+                        help='Rear bearing angle (deg) to trigger active rear-camera alignment (default: 22 deg)')
+    parser.add_argument('--align-stop-deg', type=float, default=10.0,
+                        help='Rear bearing angle (deg) to finish alignment with hysteresis (default: 10 deg)')
+    parser.add_argument('--align-max-yaw', type=float, default=0.40,
+                        help='Max angular speed (rad/s) for rear-camera alignment (default: 0.40)')
+    parser.add_argument('--far-alert-dist', type=float, default=2.2,
+                        help='Distance (m) beyond which waiting robot sounds horn if person does not approach (default: 2.2)')
+    parser.add_argument('--far-alert-sec', type=float, default=3.0,
+                        help='Seconds waiting for far/lost person to move closer before sounding horn (default: 3.0)')
+    parser.add_argument('--alert-repeat-sec', type=float, default=3.0,
+                        help='Seconds between repeated warning beeps while person still does not approach (default: 3.0)')
+    parser.add_argument('--no-audio-alert', action='store_true',
+                        help='Disable Create 3 /cmd_audio warning horn when person lags far behind')
+    parser.add_argument('--free-when-unlocked', action='store_true',
+                        help='Allow full Nav2 speed when no person is locked yet (default: wait for lock)')
+    parser.add_argument('--rate-hz', type=float, default=10.0,
+                        help='Control loop frequency Hz (default: 10.0)')
+    parser.add_argument('--log-dir', default=DEFAULT_LOG_DIR,
+                        help='Directory to save CSV experiment logs')
+    parser.add_argument('--no-log', action='store_true',
+                        help='Disable CSV logging')
+    args, ros_args = parser.parse_known_args()
+
+    rclpy.init(args=ros_args)
+    node = AdaptiveSpeedSupervisor(args)
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

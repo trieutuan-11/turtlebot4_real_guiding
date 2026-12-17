@@ -1,0 +1,9 @@
+# Python dependencies for TurtleBot 4 Real-Robot Adaptive Guiding + PyQt5 Control Center
+numpy>=1.24,<2.0
+scipy>=1.10
+matplotlib>=3.7
+PyYAML>=6.0
+opencv-python>=4.8
+mediapipe>=0.10.9
+ultralytics>=8.1
+PyQt5>=5.15

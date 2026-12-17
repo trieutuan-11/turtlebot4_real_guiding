@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""
+Block 2B — Camera-Guided 360-deg LiDAR Human Tracker + 2D Kalman Filter (TurtleBot 4).
+
+Fuses:
+  - /camera_reid/target (JSON from Block 2A camera_person_reid.py)
+  - /scan               (RPLiDAR A1 360-deg 2D LiDAR)
+  - /odom               (Create 3 wheel odometry for ego-motion compensation)
+  - TF2                 (base_link <- rplidar_link)
+
+4-Mode Fusion State Machine:
+  1. CAMERA_GUIDED       : Camera sees locked target -> LiDAR ONLY accepts leg clusters
+                           inside camera bearing cone (theta_cam +/- 14 deg), preventing
+                           ID switches to passersby or chair legs.
+  2. OCCLUDED_COAST      : Camera sees a passerby blocking the target -> freezes updates
+                           against crossing legs and coasts KF smoothly up to 1.5s.
+  3. LIDAR_CORNER_BRIDGE : Target exits camera's 69-deg FoV during a 90-deg turn ->
+                           360-deg LiDAR + tight KF gating bridges tracking smoothly
+                           until camera re-acquires target.
+  4. LIDAR_ONLY          : Optional fallback (--allow-lidar-only) when Block 2A is off,
+                           useful for thesis ablation comparing LiDAR-only vs Fusion.
+
+Publishes:
+  - /human/relative_state (Float32MultiArray): [dist, rel_angle, human_v, robot_v, is_visible]
+  - /fused_tracker/status (std_msgs/String, JSON)
+  - /fused_tracker/marker (visualization_msgs/Marker) for RViz2
+"""
+
+import argparse
+import json
+import math
+import time
+import numpy as np
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from rclpy.time import Time
+
+from geometry_msgs.msg import Point
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import Float32MultiArray, String
+from tf2_ros import Buffer, TransformListener
+from visualization_msgs.msg import Marker
+
+
+def euler_from_quaternion(q) -> float:
+    siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+    cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
+def normalize_angle(a: float) -> float:
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+class ConstantVelocityKalmanFilter2D:
+    """Linear 2D Constant-Velocity Kalman Filter for human state [x, y, vx, vy]^T in odom frame."""
+
+    def __init__(self, process_noise_accel: float = 1.4, meas_noise_std: float = 0.045):
+        self.x = np.zeros((4, 1), dtype=float)
+        self.P = np.eye(4, dtype=float)
+        self.H = np.array([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ], dtype=float)
+        self.R = np.eye(2, dtype=float) * (meas_noise_std ** 2)
+        self.q_var = process_noise_accel ** 2
+        self.initialized = False
+
+    def reset(self, x0: float, y0: float):
+        self.x = np.array([[x0], [y0], [0.0], [0.0]], dtype=float)
+        self.P = np.diag([0.05, 0.05, 0.25, 0.25])
+        self.initialized = True
+
+    def clear(self):
+        self.initialized = False
+
+    def predict(self, dt: float, damp_vel: float = 1.0, max_vel: float = 0.85):
+        if not self.initialized or dt <= 0.0:
+            return
+        F = np.array([
+            [1.0, 0.0, dt,  0.0],
+            [0.0, 1.0, 0.0, dt],
+            [0.0, 0.0, damp_vel, 0.0],
+            [0.0, 0.0, 0.0, damp_vel],
+        ], dtype=float)
+        dt2 = dt * dt
+        dt3 = dt2 * dt * 0.5
+        dt4 = dt2 * dt2 * 0.25
+        Q = np.array([
+            [dt4, 0.0, dt3, 0.0],
+            [0.0, dt4, 0.0, dt3],
+            [dt3, 0.0, dt2, 0.0],
+            [0.0, dt3, 0.0, dt2],
+        ], dtype=float) * self.q_var
+        self.x = F @ self.x
+        # Cap internal KF velocity so a brief dropout never launches predicted position to 4.8m
+        vx, vy = float(self.x[2, 0]), float(self.x[3, 0])
+        spd = math.hypot(vx, vy)
+        if spd > max_vel:
+            scale = max_vel / spd
+            self.x[2, 0] = vx * scale
+            self.x[3, 0] = vy * scale
+        self.P = F @ self.P @ F.T + Q
+
+    def update(self, zx: float, zy: float, max_innov: float = 0.50, max_vel: float = 0.85):
+        if not self.initialized:
+            self.reset(zx, zy)
+            return
+        z = np.array([[zx], [zy]], dtype=float)
+        y = z - self.H @ self.x
+        # Huber-style innovation clamp prevents single noisy leg-edge ray from spiking v_h > 1.2 m/s
+        inorm = float(math.hypot(float(y[0, 0]), float(y[1, 0])))
+        if inorm > max_innov:
+            y = y * (max_innov / inorm)
+        S = self.H @ self.P @ self.H.T + self.R
+        K = self.P @ self.H.T @ np.linalg.inv(S)
+        self.x = self.x + K @ y
+        vx, vy = float(self.x[2, 0]), float(self.x[3, 0])
+        spd = math.hypot(vx, vy)
+        if spd > max_vel:
+            scale = max_vel / spd
+            self.x[2, 0] = vx * scale
+            self.x[3, 0] = vy * scale
+        I = np.eye(4, dtype=float)
+        self.P = (I - K @ self.H) @ self.P
+
+    @property
+    def pos(self):
+        return float(self.x[0, 0]), float(self.x[1, 0])
+
+    @property
+    def vel(self):
+        return float(self.x[2, 0]), float(self.x[3, 0])
+
+
+class FusedHumanTracker(Node):
+    def __init__(self, args):
+        super().__init__('fused_human_tracker')
+        self.args = args
+
+        # LiDAR clustering parameters (tuned for real RPLiDAR A1 close 0.25m & far 3.8m)
+        self.cluster_jump_dist = 0.20
+        self.min_leg_points = 2
+        self.min_leg_width = 0.03
+        self.max_leg_width = 0.42
+        self.min_leg_pair_dist = 0.08
+        self.max_leg_pair_dist = 0.65
+        self.min_single_body_width = 0.12
+        self.max_single_body_width = 0.78
+        self.leg_radius_offset = 0.065
+        self.body_radius_offset = 0.12
+        self.min_detect_range = 0.22
+        self.max_detect_range = float(args.max_range)
+        self.close_follow_dist = float(args.close_follow_dist)
+
+        # Fusion gates
+        self.cam_angle_gate_rad = math.radians(float(args.cam_angle_gate_deg))
+        self.kf_assoc_gate = float(args.assoc_gate)
+        self.occluded_coast_sec = float(args.occluded_coast_sec)
+        self.corner_timeout_sec = float(args.corner_timeout_sec)
+        self.allow_lidar_only = bool(args.allow_lidar_only)
+
+        # Robot odom state
+        self.robot_x = 0.0
+        self.robot_y = 0.0
+        self.robot_yaw = 0.0
+        self.robot_vx = 0.0
+        self.has_odom = False
+
+        # Fallback TurtleBot 4 Standard URDF TF (rplidar_link -> base_link)
+        self.lidar_tx = -0.04
+        self.lidar_ty = 0.0
+        self.lidar_tyaw = math.pi / 2.0
+        self.tf_resolved = False
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+        # Latest Camera Re-ID message
+        self.cam_data = None
+        self.cam_rx_mono = 0.0
+        self.last_lock_seq = 0
+
+        # Kalman Filter & tracking state
+        self.kf = ConstantVelocityKalmanFilter2D(process_noise_accel=1.4, meas_noise_std=0.045)
+        self.last_scan_mono = None
+        self.last_meas_mono = None
+        self.smoothed_human_speed = 0.0
+        self.mode = 'WAITING'
+        self.last_match_type = 'NONE'
+        self._last_log_mono = 0.0
+        # Outlier-resistant re-lock & foreground-override buffers
+        self._relock_cand = None
+        self._relock_count = 0
+        self._fg_override_count = 0
+
+        qos_sensor = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+        )
+
+        self.sub_scan = self.create_subscription(LaserScan, '/scan', self._on_scan, qos_sensor)
+        self.sub_odom = self.create_subscription(Odometry, '/odom', self._on_odom, qos_sensor)
+        self.sub_cam = self.create_subscription(String, '/camera_reid/target', self._on_camera_target, 10)
+
+        self.pub_rel = self.create_publisher(Float32MultiArray, '/human/relative_state', 10)
+        self.pub_status = self.create_publisher(String, '/fused_tracker/status', 10)
+        self.pub_marker = self.create_publisher(Marker, '/fused_tracker/marker', 10)
+
+        self.get_logger().info(
+            f'FusedHumanTracker ready (cam_angle_gate=+/-{args.cam_angle_gate_deg:.1f} deg, '
+            f'allow_lidar_only={self.allow_lidar_only})'
+        )
+
+    def _on_odom(self, msg: Odometry):
+        self.has_odom = True
+        self.robot_x = msg.pose.pose.position.x
+        self.robot_y = msg.pose.pose.position.y
+        self.robot_yaw = euler_from_quaternion(msg.pose.pose.orientation)
+        self.robot_vx = msg.twist.twist.linear.x
+
+    def _on_camera_target(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+            self.cam_data = data
+            self.cam_rx_mono = time.monotonic()
+            # If user explicitly unlocked camera target, clear KF unless lidar-only is allowed
+            if not data.get('locked', False) and not self.allow_lidar_only:
+                self.kf.clear()
+                self.smoothed_human_speed = 0.0
+                self._fg_override_count = 0
+                self._relock_count = 0
+                self.mode = 'WAITING_LOCK'
+            elif data.get('locked', False):
+                lseq = int(data.get('lock_seq', 0))
+                if lseq > 0 and lseq != self.last_lock_seq:
+                    self.last_lock_seq = lseq
+                    self.kf.clear()
+                    self.smoothed_human_speed = 0.0
+                    self._fg_override_count = 0
+                    self._relock_cand = None
+                    self._relock_count = 0
+                    self.get_logger().info(f'[LOCK #{lseq}] Chot khoa moi -> reset KF de bat lai chan gan nhat!')
+        except Exception:
+            pass
+
+    def _resolve_lidar_tf(self, scan_frame: str):
+        if self.tf_resolved or not scan_frame:
+            return
+        try:
+            tf = self.tf_buffer.lookup_transform('base_link', scan_frame, Time())
+            self.lidar_tx = tf.transform.translation.x
+            self.lidar_ty = tf.transform.translation.y
+            self.lidar_tyaw = euler_from_quaternion(tf.transform.rotation)
+            self.tf_resolved = True
+            self.get_logger().info(
+                f'Resolved TF base_link <- {scan_frame}: '
+                f'tx={self.lidar_tx:.3f}, ty={self.lidar_ty:.3f}, yaw={math.degrees(self.lidar_tyaw):.1f} deg'
+            )
+        except Exception:
+            pass
+
+    def _base_to_odom(self, xb: float, yb: float):
+        c = math.cos(self.robot_yaw)
+        s = math.sin(self.robot_yaw)
+        return self.robot_x + xb * c - yb * s, self.robot_y + xb * s + yb * c
+
+    def _odom_to_base(self, xo: float, yo: float):
+        dx = xo - self.robot_x
+        dy = yo - self.robot_y
+        c = math.cos(self.robot_yaw)
+        s = math.sin(self.robot_yaw)
+        return dx * c + dy * s, -dx * s + dy * c
+
+    def _extract_candidates(self, msg: LaserScan, allow_side_sector: bool = False):
+        """Extract TWO_LEG and SINGLE_BODY human candidates in base_link frame."""
+        points = []
+        angle = msg.angle_min
+        max_cluster_range = max(self.max_detect_range + 1.5, 6.0)
+
+        for r in msg.ranges:
+            if math.isfinite(r) and msg.range_min <= r <= min(msg.range_max, max_cluster_range):
+                theta_b = angle + self.lidar_tyaw
+                xb = self.lidar_tx + r * math.cos(theta_b)
+                yb = self.lidar_ty + r * math.sin(theta_b)
+                points.append((xb, yb))
+            else:
+                points.append(None)
+            angle += msg.angle_increment
+
+        # 1. Sequential Jump-Distance Clustering (keeps walls as long clusters -> rejected)
+        raw_clusters = []
+        current = []
+        jump_sq = self.cluster_jump_dist ** 2
+        for pt in points:
+            if pt is None:
+                if current:
+                    raw_clusters.append(current)
+                    current = []
+                continue
+            if not current:
+                current.append(pt)
+            else:
+                dx = pt[0] - current[-1][0]
+                dy = pt[1] - current[-1][1]
+                if (dx * dx + dy * dy) <= jump_sq:
+                    current.append(pt)
+                else:
+                    raw_clusters.append(current)
+                    current = [pt]
+        if current:
+            raw_clusters.append(current)
+
+        # Merge wrap-around cluster across -pi/+pi seam
+        if len(raw_clusters) >= 2 and points[0] is not None and points[-1] is not None:
+            dx = raw_clusters[0][0][0] - raw_clusters[-1][-1][0]
+            dy = raw_clusters[0][0][1] - raw_clusters[-1][-1][1]
+            if (dx * dx + dy * dy) <= jump_sq:
+                raw_clusters[0] = raw_clusters[-1] + raw_clusters[0]
+                raw_clusters.pop()
+
+        # 2. Filter sector & size (reject walls > 0.65m and tiny noise < 3 rays)
+        max_x_base = 0.35 if allow_side_sector else -0.15
+        max_abs_y = 2.60 if allow_side_sector else 2.20
+        sector_clusters = []
+
+        for cl in raw_clusters:
+            n = len(cl)
+            if n < self.min_leg_points:
+                continue
+            xs = [p[0] for p in cl]
+            ys = [p[1] for p in cl]
+            cx = sum(xs) / n
+            cy = sum(ys) / n
+            r_center = math.hypot(cx, cy)
+            if r_center < self.min_detect_range or r_center > self.max_detect_range:
+                continue
+            if cx > max_x_base or abs(cy) > max_abs_y:
+                continue
+            width = math.hypot(cl[-1][0] - cl[0][0], cl[-1][1] - cl[0][1])
+            if width > self.max_single_body_width or width < self.min_leg_width:
+                continue
+            sector_clusters.append((cx, cy, width, n))
+
+        # 3. Group nearby leg-sized clusters into TWO_LEG pairs
+        leg_indices = [i for i, c in enumerate(sector_clusters) if self.min_leg_width <= c[2] <= self.max_leg_width]
+        used = set()
+        candidates = []
+
+        for ii in range(len(leg_indices)):
+            i = leg_indices[ii]
+            if i in used:
+                continue
+            best_j = None
+            best_d = 1e9
+            for jj in range(ii + 1, len(leg_indices)):
+                j = leg_indices[jj]
+                if j in used:
+                    continue
+                d = math.hypot(sector_clusters[i][0] - sector_clusters[j][0],
+                               sector_clusters[i][1] - sector_clusters[j][1])
+                if self.min_leg_pair_dist <= d <= self.max_leg_pair_dist and d < best_d:
+                    best_d = d
+                    best_j = j
+            if best_j is not None:
+                used.add(i)
+                used.add(best_j)
+                mx = 0.5 * (sector_clusters[i][0] + sector_clusters[best_j][0])
+                my = 0.5 * (sector_clusters[i][1] + sector_clusters[best_j][1])
+                rm = max(math.hypot(mx, my), 1e-3)
+                # Shift centroid slightly away from sensor to leg center
+                mx += (mx / rm) * self.leg_radius_offset
+                my += (my / rm) * self.leg_radius_offset
+                candidates.append({
+                    'xb': mx, 'yb': my,
+                    'range': math.hypot(mx, my),
+                    'angle': math.atan2(my, mx),
+                    'type': 'TWO_LEG',
+                })
+
+        # 4. Unpaired body-sized fallback clusters
+        for i, (cx, cy, width, n) in enumerate(sector_clusters):
+            if i in used:
+                continue
+            if self.min_single_body_width <= width <= self.max_single_body_width:
+                rm = max(math.hypot(cx, cy), 1e-3)
+                mx = cx + (cx / rm) * self.body_radius_offset
+                my = cy + (cy / rm) * self.body_radius_offset
+                candidates.append({
+                    'xb': mx, 'yb': my,
+                    'range': math.hypot(mx, my),
+                    'angle': math.atan2(my, mx),
+                    'type': 'SINGLE_BODY',
+                })
+
+        return candidates
+
+    def _on_scan(self, msg: LaserScan):
+        self._resolve_lidar_tf(msg.header.frame_id)
+        now = time.monotonic()
+        dt = 0.11 if self.last_scan_mono is None else max(0.02, min(0.5, now - self.last_scan_mono))
+        self.last_scan_mono = now
+
+        # Separate active camera freshness (<= 2.0s) from weak-Wi-Fi lock retention (<= 6.0s):
+        # Far down a corridor, raw OAK-D frames can dip to 0.7-1.5 Hz (2-4s gaps) while LiDAR
+        # stays solid at 7.3 Hz -> bridge seamlessly with LiDAR instead of dropping to WAITING_LOCK!
+        cam_age = 999.0 if self.cam_data is None else (now - self.cam_rx_mono)
+        cam_fresh = (cam_age <= 2.0)
+        cam_alive = (cam_age <= 6.0)
+        last_cam_locked = (self.cam_data is not None) and bool(self.cam_data.get('locked', False))
+        last_cam_occluded = (self.cam_data is not None) and bool(self.cam_data.get('occluded', False))
+        cam_locked = cam_fresh and last_cam_locked
+        cam_visible = cam_locked and bool(self.cam_data.get('visible', False))
+        cam_occluded = cam_locked and last_cam_occluded
+        cam_num_people = int(self.cam_data.get('num_people', 0)) if cam_fresh else 0
+
+        # Estimate current distance from KF to detect close-range (< 1.25m) camera-blind zone
+        est_dist = 99.0
+        if self.kf.initialized:
+            hx_b0, hy_b0 = self._odom_to_base(*self.kf.pos)
+            est_dist = math.hypot(hx_b0, hy_b0)
+
+        # Determine active fusion mode
+        if cam_visible:
+            self.mode = 'CAMERA_GUIDED'
+        elif cam_occluded or ((not cam_fresh) and cam_alive and last_cam_locked and last_cam_occluded):
+            # Stranger/passerby is blocking the rear camera (whether 1 person hiding the
+            # follower OR >=2 people in frame, including brief Wi-Fi stall while occluded) ->
+            # NEVER track the blocker's legs with LiDAR! Require camera re-confirmation!
+            self.mode = 'OCCLUDED_COAST'
+        elif (not cam_fresh) and cam_alive and last_cam_locked and self.kf.initialized:
+            # Weak Wi-Fi camera lag (2.0..6.0s) while previously cleanly tracking ->
+            # hold smoothly with 360-deg LiDAR instead of braking into IDLE_WAIT_LOCK!
+            self.mode = 'LIDAR_CLOSE_FOLLOW' if est_dist < self.close_follow_dist else 'LIDAR_CORNER_BRIDGE'
+        elif cam_locked and self.kf.initialized and est_dist < self.close_follow_dist and cam_num_people == 0:
+            # Real follower walked SO close that YOLO has 0 boxes -> keep LiDAR close-follow
+            self.mode = 'LIDAR_CLOSE_FOLLOW'
+        elif cam_locked and self.kf.initialized and cam_num_people == 0:
+            # Target exited camera's 69-deg FoV (0 people in frame, e.g. 90-deg turn) ->
+            # seamlessly bridge with 360-deg LiDAR!
+            self.mode = 'LIDAR_CORNER_BRIDGE'
+        elif cam_locked and self.kf.initialized:
+            # 1-2 frames with an unmatched person before occluded_streak hits 3 -> coast safely,
+            # never update KF with an unverified person's legs!
+            self.mode = 'OCCLUDED_COAST'
+        elif (not cam_fresh) and self.allow_lidar_only:
+            self.mode = 'LIDAR_ONLY'
+        else:
+            self.mode = 'WAITING_LOCK'
+            self._publish_output(0.0, math.pi, 0.0, False, msg.header.stamp)
+            return
+
+        # Extract LiDAR candidates (expand to side sector during corner/close bridging)
+        allow_side = self.mode in ('LIDAR_CORNER_BRIDGE', 'LIDAR_CLOSE_FOLLOW')
+        cands = self._extract_candidates(msg, allow_side_sector=allow_side)
+        for c in cands:
+            c['xo'], c['yo'] = self._base_to_odom(c['xb'], c['yb'])
+
+        # Predict KF forward: damp velocity strongly when coasting so KF never drifts away to 4.8m!
+        if self.kf.initialized:
+            since_meas = 99.0 if self.last_meas_mono is None else (now - self.last_meas_mono)
+            if self.mode == 'OCCLUDED_COAST' or since_meas >= 0.25:
+                damp = 0.55
+            else:
+                damp = 0.94
+            self.kf.predict(dt, damp_vel=damp, max_vel=0.85)
+
+        matched = None
+
+        # ---------------- Mode 1: CAMERA_GUIDED ----------------
+        if self.mode == 'CAMERA_GUIDED':
+            cam_bearing = float(self.cam_data['bearing_base_rad'])
+            cam_dist = float(self.cam_data.get('coarse_dist_m', 0.0))
+
+            # Keep ONLY LiDAR leg clusters inside the camera's target bearing cone
+            in_cone = [
+                c for c in cands
+                if abs(normalize_angle(c['angle'] - cam_bearing)) <= self.cam_angle_gate_rad
+            ]
+            if in_cone:
+                if self.kf.initialized:
+                    px, py = self.kf.pos
+                    # First: prefer candidates within a physical continuity gate (<= 0.90m of KF prediction)
+                    # This completely prevents 1-frame teleports to 4.5m background furniture!
+                    near_cands = [c for c in in_cone if math.hypot(c['xo'] - px, c['yo'] - py) <= 0.90]
+                    if near_cands:
+                        # Escape static background-object trap (e.g. chair/column at 2.5-3.3m while
+                        # the real follower stands right in front at 1.0m inside the camera cone!):
+                        kf_r = math.hypot(*self._odom_to_base(px, py))
+                        fg_pool = [c for c in in_cone if c['type'] == 'TWO_LEG']
+                        if not fg_pool and cam_num_people <= 1:
+                            fg_pool = in_cone
+                        fg_best = min(fg_pool, key=lambda c: c['range']) if fg_pool else None
+                        override_done = False
+                        if fg_best is not None and (kf_r - fg_best['range']) >= 0.65:
+                            cam_confirms = (cam_dist > 0.3) and (
+                                abs(fg_best['range'] - cam_dist) <= abs(kf_r - cam_dist) - 0.45
+                            )
+                            static_far_trap = (
+                                (cam_num_people <= 1)
+                                and (kf_r >= 2.2)
+                                and (self.smoothed_human_speed < 0.08)
+                                and (fg_best['type'] == 'TWO_LEG')
+                            )
+                            if cam_confirms or static_far_trap:
+                                self._fg_override_count += 1
+                                if self._fg_override_count >= 3:
+                                    matched = fg_best
+                                    self.kf.reset(fg_best['xo'], fg_best['yo'])
+                                    self._fg_override_count = 0
+                                    self._relock_cand = None
+                                    self._relock_count = 0
+                                    override_done = True
+                                    self.get_logger().info(
+                                        f'[FG-OVERRIDE] Thoat bay vat nen {kf_r:.2f}m -> '
+                                        f'{fg_best["type"]} o {fg_best["range"]:.2f}m (cam={cam_dist:.2f}m)'
+                                    )
+                            else:
+                                self._fg_override_count = 0
+                        else:
+                            self._fg_override_count = 0
+
+                        if not override_done:
+                            matched = min(
+                                near_cands,
+                                key=lambda c: math.hypot(c['xo'] - px, c['yo'] - py)
+                                              + 0.8 * abs(normalize_angle(c['angle'] - cam_bearing))
+                                              - (0.15 if c['type'] == 'TWO_LEG' else 0.0)
+                            )
+                            self._relock_cand = None
+                            self._relock_count = 0
+                    else:
+                        # No near candidate: only re-lock onto a new position if the closest foreground
+                        # cluster in the camera cone persists for >= 3 consecutive scans AND old track
+                        # has been missing >= 0.7s!
+                        age_old = 99.0 if self.last_meas_mono is None else (now - self.last_meas_mono)
+                        fg = min(in_cone, key=lambda c: c['range'] - (0.25 if c['type'] == 'TWO_LEG' else 0.0))
+                        # Cross-check against camera coarse distance so background furniture at 3.5m is never re-locked
+                        cam_dist_ok = (cam_dist <= 0.3) or (abs(fg['range'] - cam_dist) <= 1.35)
+                        if age_old >= 0.7 and fg['range'] <= 3.6 and cam_dist_ok:
+                            if self._relock_cand is not None and math.hypot(fg['xo'] - self._relock_cand[0], fg['yo'] - self._relock_cand[1]) <= 0.45:
+                                self._relock_count += 1
+                            else:
+                                self._relock_cand = (fg['xo'], fg['yo'])
+                                self._relock_count = 1
+                            if self._relock_count >= 3:
+                                matched = fg
+                                self.kf.reset(fg['xo'], fg['yo'])
+                                self._relock_cand = None
+                                self._relock_count = 0
+                else:
+                    # Initial lock-on: prefer closest foreground human cluster (<= 3.5m) inside camera cone
+                    init_cone = [c for c in in_cone if c['range'] <= 3.5] or in_cone
+                    matched = min(
+                        init_cone,
+                        key=lambda c: 0.7 * c['range']
+                                      + (0.3 * abs(c['range'] - cam_dist) if cam_dist > 0.3 else 0.0)
+                                      + 1.5 * abs(normalize_angle(c['angle'] - cam_bearing))
+                                      - (0.25 if c['type'] == 'TWO_LEG' else 0.0)
+                    )
+
+        # ---------------- Mode 2: OCCLUDED_COAST ----------------
+        elif self.mode == 'OCCLUDED_COAST':
+            # Do NOT update KF with crossing passerby legs! Coast cleanly up to occluded_coast_sec.
+            matched = None
+
+        # ---------------- Mode 3: LIDAR_CORNER_BRIDGE / LIDAR_CLOSE_FOLLOW ----------------
+        elif self.mode in ('LIDAR_CORNER_BRIDGE', 'LIDAR_CLOSE_FOLLOW'):
+            if self.kf.initialized and cands:
+                px, py = self.kf.pos
+                gate = 0.70 if self.mode == 'LIDAR_CLOSE_FOLLOW' else self.kf_assoc_gate
+                best_cost = 1e9
+                for c in cands:
+                    d_pred = math.hypot(c['xo'] - px, c['yo'] - py)
+                    if d_pred <= gate:
+                        cost = d_pred - (0.12 if c['type'] == 'TWO_LEG' else 0.0)
+                        if cost < best_cost:
+                            best_cost = cost
+                            matched = c
+
+        # ---------------- Mode 4: LIDAR_ONLY (optional fallback) ----------------
+        elif self.mode == 'LIDAR_ONLY':
+            if self.kf.initialized and cands:
+                px, py = self.kf.pos
+                best_cost = 1e9
+                for c in cands:
+                    d_pred = math.hypot(c['xo'] - px, c['yo'] - py)
+                    if d_pred <= self.kf_assoc_gate:
+                        cost = d_pred - (0.15 if c['type'] == 'TWO_LEG' else 0.0)
+                        if cost < best_cost:
+                            best_cost = cost
+                            matched = c
+            elif not self.kf.initialized and cands:
+                # Init on closest centered rear candidate within 3.2m
+                init_cands = [c for c in cands if c['range'] <= 3.2 and abs(c['yb']) <= 1.1]
+                if init_cands:
+                    matched = min(init_cands, key=lambda c: c['range'] - (0.3 if c['type'] == 'TWO_LEG' else 0.0))
+
+        # Update KF if we have a valid measurement
+        if matched is not None:
+            if not self.kf.initialized:
+                self.kf.reset(matched['xo'], matched['yo'])
+            else:
+                self.kf.update(matched['xo'], matched['yo'])
+            self.last_meas_mono = now
+            self.last_match_type = matched['type']
+        else:
+            self.last_match_type = 'COAST'
+
+        # Check visibility / timeout
+        if not self.kf.initialized or self.last_meas_mono is None:
+            if self.mode == 'OCCLUDED_COAST':
+                self.mode = 'OCCLUDED_WAIT_RECONFIRM'
+            self.smoothed_human_speed = 0.0
+            self._publish_output(0.0, math.pi, 0.0, False, msg.header.stamp)
+            return
+
+        age = now - self.last_meas_mono
+        max_age = self.occluded_coast_sec if self.mode == 'OCCLUDED_COAST' else self.corner_timeout_sec
+        if age > max_age:
+            if self.mode == 'OCCLUDED_COAST':
+                # Passerby stayed blocking -> clear stale KF & require fresh Camera Re-ID confirmation!
+                self.kf.clear()
+                self.mode = 'OCCLUDED_WAIT_RECONFIRM'
+            elif self.mode != 'CAMERA_GUIDED':
+                self.mode = 'LOST'
+            self.smoothed_human_speed = 0.0
+            self._publish_output(0.0, math.pi, 0.0, False, msg.header.stamp)
+            return
+
+        # Compute relative distance, angle, and smooth human walking speed in odom frame
+        hx_o, hy_o = self.kf.pos
+        hvx_o, hvy_o = self.kf.vel
+        hx_b, hy_b = self._odom_to_base(hx_o, hy_o)
+
+        dist = math.hypot(hx_b, hy_b)
+        rel_angle = math.atan2(hy_b, hx_b)
+
+        raw_speed = math.hypot(hvx_o, hvy_o)
+        if raw_speed < 0.05:
+            raw_speed = 0.0
+        raw_speed = min(raw_speed, 0.95)
+        # Responsive yet smooth low-pass filter so adaptive speed follows human pace changes quickly
+        self.smoothed_human_speed = 0.60 * self.smoothed_human_speed + 0.40 * raw_speed
+
+        self._publish_output(dist, rel_angle, self.smoothed_human_speed, True, msg.header.stamp)
+        self._publish_marker(hx_o, hy_o, hvx_o, hvy_o, msg.header.stamp)
+
+        if now - self._last_log_mono >= 1.0:
+            self._last_log_mono = now
+            cam_sim = self.cam_data.get('appearance_sim', 0.0) if cam_fresh else 0.0
+            self.get_logger().info(
+                f'[{self.mode:19s}] d={dist:.2f}m | v_h={self.smoothed_human_speed:.2f}m/s | '
+                f'v_r={self.robot_vx:.2f}m/s | match={self.last_match_type} | sim={cam_sim:.2f}'
+            )
+
+    def _publish_output(self, dist: float, rel_angle: float, human_v: float, visible: bool, stamp):
+        arr = Float32MultiArray()
+        arr.data = [
+            float(dist),
+            float(rel_angle),
+            float(human_v),
+            float(self.robot_vx),
+            1.0 if visible else 0.0,
+        ]
+        self.pub_rel.publish(arr)
+
+        st = {
+            'mode': self.mode,
+            'visible': visible,
+            'dist_m': round(dist, 3),
+            'rel_angle_deg': round(math.degrees(rel_angle), 1),
+            'human_v_mps': round(human_v, 3),
+            'robot_v_mps': round(self.robot_vx, 3),
+            'match_type': self.last_match_type,
+        }
+        smsg = String()
+        smsg.data = json.dumps(st)
+        self.pub_status.publish(smsg)
+
+    def _publish_marker(self, hx: float, hy: float, hvx: float, hvy: float, stamp):
+        m = Marker()
+        m.header.frame_id = 'odom'
+        m.header.stamp = stamp
+        m.ns = 'fused_human'
+        m.id = 0
+        m.type = Marker.ARROW
+        m.action = Marker.ADD
+
+        p0 = Point(x=hx, y=hy, z=0.25)
+        speed = math.hypot(hvx, hvy)
+        scale_v = 0.8 if speed > 0.08 else 0.0
+        p1 = Point(x=hx + hvx * scale_v, y=hy + hvy * scale_v, z=0.25)
+        if speed <= 0.08:
+            p1 = Point(x=hx + 0.25 * math.cos(self.robot_yaw), y=hy + 0.25 * math.sin(self.robot_yaw), z=0.25)
+        m.points = [p0, p1]
+        m.scale.x = 0.12
+        m.scale.y = 0.22
+        m.scale.z = 0.20
+
+        # Color by fusion mode: Green=CAMERA_GUIDED, Magenta=CLOSE_FOLLOW, Yellow=CORNER_BRIDGE, Orange=OCCLUDED
+        if self.mode == 'CAMERA_GUIDED':
+            m.color.r, m.color.g, m.color.b = 0.1, 0.95, 0.2
+        elif self.mode == 'LIDAR_CLOSE_FOLLOW':
+            m.color.r, m.color.g, m.color.b = 0.95, 0.2, 0.95
+        elif self.mode == 'LIDAR_CORNER_BRIDGE':
+            m.color.r, m.color.g, m.color.b = 1.0, 0.85, 0.0
+        elif self.mode == 'OCCLUDED_COAST':
+            m.color.r, m.color.g, m.color.b = 1.0, 0.45, 0.0
+        else:
+            m.color.r, m.color.g, m.color.b = 0.1, 0.8, 1.0
+        m.color.a = 0.95
+        self.pub_marker.publish(m)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Block 2B: Camera-Guided 360-deg LiDAR Human Tracker.')
+    parser.add_argument('--cam-angle-gate-deg', type=float, default=18.0,
+                        help='Half-width of camera angular cone for LiDAR leg gating (default: 18 deg)')
+    parser.add_argument('--assoc-gate', type=float, default=0.75,
+                        help='Nearest-neighbor gate radius (m) during corner bridging / lidar-only')
+    parser.add_argument('--max-range', type=float, default=3.8,
+                        help='Max LiDAR tracking distance (m) to reject far background furniture')
+    parser.add_argument('--close-follow-dist', type=float, default=1.25,
+                        help='Distance (m) below which LiDAR seamlessly keeps tracking even if camera is too close')
+    parser.add_argument('--occluded-coast-sec', type=float, default=1.2,
+                        help='Max seconds to coast during passerby occlusion before requiring re-confirmation (default: 1.2)')
+    parser.add_argument('--corner-timeout-sec', type=float, default=3.0,
+                        help='Max seconds to bridge tracking with 360-deg LiDAR when out of camera FoV')
+    parser.add_argument('--allow-lidar-only', action='store_true',
+                        help='Allow pure LiDAR tracking when Block 2A camera_person_reid is not running')
+    args, ros_args = parser.parse_known_args()
+
+    rclpy.init(args=ros_args)
+    node = FusedHumanTracker(args)
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

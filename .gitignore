@@ -1,0 +1,30 @@
+# Large recorded rosbags & raw experiment CSV logs (keep summary PNG plots in results/)
+bags/
+logs/
+*.db3
+*.db3-*
+*.mcap
+
+# Pretrained model weights (YOLOv8n auto-downloads on first run)
+*.pt
+*.onnx
+
+# ROS 2 build artifacts
+build/
+install/
+log/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv*/
+venv/
+
+# IDE & OS temporary files
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*~
