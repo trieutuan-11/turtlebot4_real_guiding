@@ -110,6 +110,7 @@ class AdaptiveSpeedSupervisor(Node):
         self.rel_angle = math.pi
         self.human_v = 0.0
         self.robot_v = 0.0
+        self.robot_wz = 0.0
         self.is_visible = False
         self.last_human_rx_mono = 0.0
 
@@ -128,6 +129,8 @@ class AdaptiveSpeedSupervisor(Node):
         self.waiting_for_resume = False
         self.lost_since_mono = None
         self.aligning_camera = False
+        self.last_align_done_mono = 0.0
+        self.align_cooldown_sec = 2.5
         self.last_known_rear_err = 0.0
         self.search_start_mono = None
         self.search_dir = 1.0
@@ -241,7 +244,8 @@ class AdaptiveSpeedSupervisor(Node):
             self.audio_armed = False
             self._reset_far_alert()
             self._reset_search_state()
-            self.get_logger().info('[ALERT] Da nhan lenh cancel -> tam tat coi canh bao cho den chuyen di moi.')
+            self._stop_align_rotation()
+            self.get_logger().info('[ALERT] Da nhan lenh cancel -> tam tat coi canh bao & dung xoay camera cho den chuyen di moi.')
         elif cmd:
             self.audio_armed = True
 
@@ -277,6 +281,7 @@ class AdaptiveSpeedSupervisor(Node):
 
     def _on_odom(self, msg: Odometry):
         self.robot_v = abs(float(msg.twist.twist.linear.x))
+        self.robot_wz = abs(float(msg.twist.twist.angular.z))
 
     def _on_scan(self, msg: LaserScan):
         if not self.tf_resolved and msg.header.frame_id:
@@ -483,9 +488,15 @@ class AdaptiveSpeedSupervisor(Node):
         if self.waiting_for_resume:
             # Require the person to be BOTH within resume_dist AND cleanly centered inside the rear
             # camera frame (|rear_err| <= align_stop_deg) before resuming guiding!
-            centered_in_frame = (not self.enable_camera_align) or (rear_err_deg <= self.align_stop_deg)
+            centered_in_frame = (
+                (not self.enable_camera_align)
+                or (not self.audio_armed)
+                or (rear_err_deg <= self.align_stop_deg)
+            )
             if visible and self.dist <= self.resume_dist and centered_in_frame:
                 self.waiting_for_resume = False
+                if self.aligning_camera:
+                    self.last_align_done_mono = now
                 self._stop_align_rotation()
                 self._reset_search_state()
                 self.get_logger().info(
@@ -494,12 +505,21 @@ class AdaptiveSpeedSupervisor(Node):
             else:
                 self.last_cmd_v = self.controller.brake_to_zero(dt)
                 self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
+                can_rotate_now = self.aligning_camera or (
+                    self.robot_v < 0.06 and (now - self.last_align_done_mono) >= self.align_cooldown_sec
+                )
                 # Case A: Tracker sees the person (e.g. just re-entered camera edge or seen by LiDAR) ->
                 #         smoothly center them squarely inside the rear camera frame (ALIGN_CAMERA)!
-                if self.enable_camera_align and visible and (
-                    rear_err_deg > self.align_start_deg
-                    or (self.aligning_camera and rear_err_deg > self.align_stop_deg)
-                    or (self.dist <= self.resume_dist and rear_err_deg > self.align_stop_deg)
+                if (
+                    self.enable_camera_align
+                    and self.audio_armed
+                    and can_rotate_now
+                    and visible
+                    and (
+                        rear_err_deg > self.align_start_deg
+                        or (self.aligning_camera and rear_err_deg > self.align_stop_deg)
+                        or (self.dist <= self.resume_dist and rear_err_deg > self.align_stop_deg)
+                    )
                 ):
                     self._reset_search_state()
                     self.aligning_camera = True
@@ -511,6 +531,7 @@ class AdaptiveSpeedSupervisor(Node):
                     self.enable_camera_align
                     and self.enable_lost_search
                     and self.audio_armed
+                    and can_rotate_now
                     and (not visible)
                     and self.tracker_mode != 'OCCLUDED_WAIT_RECONFIRM'
                     and self._publish_search_rotation(now)
@@ -550,36 +571,19 @@ class AdaptiveSpeedSupervisor(Node):
             self._emit_telemetry(now, visible=visible)
             return
 
-        # 6. Active rear-camera alignment when human is stopped/waiting off to the side
+        # 6. Human paused/stopped behind robot: hold linearly in place WITHOUT hijacking /cmd_vel
+        #    (so robot stays aligned with Nav2's path instead of twisting sideways).
         if self.human_v < 0.06 and self.dist >= self.target_dist - 0.05:
+            self._stop_align_rotation()
             self.last_cmd_v = self.controller.brake_to_zero(dt)
             self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
-            if self.enable_camera_align and visible and (
-                rear_err_deg > self.align_start_deg
-                or (self.aligning_camera and rear_err_deg > self.align_stop_deg)
-            ):
-                self.aligning_camera = True
-                self.fsm_state = 'ALIGN_CAMERA'
-                self._publish_align_rotation(rear_err)
-            else:
-                self._stop_align_rotation()
-                self.fsm_state = 'WAIT_HUMAN_STOPPED'
+            self.fsm_state = 'WAIT_HUMAN_STOPPED'
             self._emit_telemetry(now, visible=visible)
             return
 
         # 7. Normal Adaptive Guiding (FF-P / Fuzzy / SFM / MPC)
-        #    If person walked far off to the side (> align_start_deg) while robot is nearly stopped,
-        #    briefly rotate rear camera toward them so Camera Re-ID re-locks before accelerating!
-        if self.enable_camera_align and visible and self.tracker_mode == 'LIDAR_CORNER_BRIDGE' and self.robot_v < 0.05:
-            if rear_err_deg > self.align_start_deg or (self.aligning_camera and rear_err_deg > self.align_stop_deg):
-                self.aligning_camera = True
-                self.fsm_state = 'ALIGN_CAMERA'
-                self.last_cmd_v = self.controller.brake_to_zero(dt)
-                self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
-                self._publish_align_rotation(rear_err)
-                self._emit_telemetry(now, visible=visible)
-                return
-
+        #    Nav2 retains 100% uninterrupted steering authority during guiding & corner turns
+        #    (360-deg LiDAR bridges corners seamlessly without fighting Nav2 via /cmd_vel_align).
         self._stop_align_rotation()
         self.fsm_state = 'GUIDING'
         startup_nudge = (self.dist < self.target_dist - 0.10) and (self.robot_v < 0.05)
