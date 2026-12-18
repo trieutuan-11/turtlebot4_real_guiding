@@ -150,13 +150,13 @@ local_costmap:
       rolling_window: true
       width: 3
       height: 3
-      resolution: 0.06
+      resolution: 0.04
       robot_radius: 0.175
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 6.5
-        inflation_radius: 0.25
+        cost_scaling_factor: 10.0
+        inflation_radius: 0.21
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: True
@@ -212,8 +212,8 @@ global_costmap:
         map_subscribe_transient_local: True
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.30
+        cost_scaling_factor: 8.0
+        inflation_radius: 0.24
       always_send_full_costmap: True
 
 planner_server:

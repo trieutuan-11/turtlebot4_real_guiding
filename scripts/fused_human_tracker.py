@@ -33,6 +33,11 @@ import math
 import time
 import numpy as np
 
+try:
+    from scipy.optimize import linear_sum_assignment
+except ImportError:
+    linear_sum_assignment = None
+
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
@@ -159,11 +164,14 @@ class FusedHumanTracker(Node):
 
         # Fusion gates
         self.cam_angle_gate_rad = math.radians(float(args.cam_angle_gate_deg))
+        self.crowd_cam_angle_gate_rad = math.radians(float(args.crowd_cam_angle_gate_deg))
         self.kf_assoc_gate = float(args.assoc_gate)
         self.occluded_coast_sec = float(args.occluded_coast_sec)
         self.corner_timeout_sec = float(args.corner_timeout_sec)
         self.nearby_leg_max_dist = float(args.nearby_leg_dist)
         self.allow_lidar_only = bool(args.allow_lidar_only)
+        self.distractor_timeout_sec = float(args.distractor_timeout_sec)
+        self.max_distractor_tracks = 3
 
         # Robot odom state
         self.robot_x = 0.0
@@ -185,8 +193,10 @@ class FusedHumanTracker(Node):
         self.cam_rx_mono = 0.0
         self.last_lock_seq = 0
 
-        # Kalman Filter & tracking state
+        # Kalman Filter & tracking state (primary TARGET + lightweight DISTRACTOR tracks)
         self.kf = ConstantVelocityKalmanFilter2D(process_noise_accel=1.4, meas_noise_std=0.045)
+        self.distractor_kfs = []
+        self._next_distractor_id = 1
         self.last_scan_mono = None
         self.last_meas_mono = None
         self.smoothed_human_speed = 0.0
@@ -241,6 +251,7 @@ class FusedHumanTracker(Node):
             # If user explicitly unlocked camera target, clear KF unless lidar-only is allowed
             if not data.get('locked', False) and not self.allow_lidar_only:
                 self.kf.clear()
+                self.distractor_kfs = []
                 self.smoothed_human_speed = 0.0
                 self._fg_override_count = 0
                 self._relock_count = 0
@@ -252,6 +263,7 @@ class FusedHumanTracker(Node):
                 if lseq > 0 and lseq != self.last_lock_seq:
                     self.last_lock_seq = lseq
                     self.kf.clear()
+                    self.distractor_kfs = []
                     self.smoothed_human_speed = 0.0
                     self._fg_override_count = 0
                     self._relock_cand = None
@@ -299,6 +311,188 @@ class FusedHumanTracker(Node):
         self.nearby_leg_angle = math.pi
         self.nearby_leg_type = 'NONE'
 
+    def _predict_and_prune_distractors(self, dt: float, now: float):
+        """Predict active distractor LiDAR Kalman filters forward and prune stale tracks."""
+        kept = []
+        for dk in self.distractor_kfs:
+            age = now - dk['last_meas_mono']
+            if age > self.distractor_timeout_sec:
+                continue
+            damp = 0.55 if age >= 0.30 else 0.90
+            dk['kf'].predict(dt, damp_vel=damp, max_vel=0.95)
+            # Prune if a distractor somehow collapsed directly onto the active target position
+            if self.kf.initialized:
+                tx, ty = self.kf.pos
+                dx, dy = dk['kf'].pos
+                if math.hypot(dx - tx, dy - ty) < 0.22 and (now - dk['last_cam_mono']) > 0.6:
+                    continue
+            kept.append(dk)
+        self.distractor_kfs = kept
+
+    def _update_distractors_from_camera(self, cam_distractors, cands, target_matched, now: float):
+        """Seed and update lightweight LiDAR KFs for camera-detected strangers/passersby."""
+        if not cam_distractors or not cands:
+            return
+        tx, ty = self.kf.pos if self.kf.initialized else (None, None)
+        used_cand_ids = set()
+        if target_matched is not None:
+            used_cand_ids.add(id(target_matched))
+
+        # Match each camera distractor bearing to its best remaining LiDAR leg cluster
+        distractor_gate = math.radians(15.0)
+        for dr in cam_distractors:
+            try:
+                d_bear = float(dr['bearing_base_rad'])
+                d_dist = float(dr.get('coarse_dist_m', 0.0))
+            except Exception:
+                continue
+            pool = []
+            for c in cands:
+                if id(c) in used_cand_ids:
+                    continue
+                if abs(normalize_angle(c['angle'] - d_bear)) > distractor_gate:
+                    continue
+                # Never steal a cluster sitting right on top of the locked target
+                if tx is not None and math.hypot(c['xo'] - tx, c['yo'] - ty) < 0.38:
+                    continue
+                pool.append(c)
+            if not pool:
+                continue
+
+            # Prefer matching an existing distractor KF first; otherwise pick closest cluster to camera dist
+            best_dk = None
+            best_cand = None
+            best_score = 1e9
+            for dk in self.distractor_kfs:
+                px, py = dk['kf'].pos
+                for c in pool:
+                    d_kf = math.hypot(c['xo'] - px, c['yo'] - py)
+                    if d_kf <= 0.85:
+                        sc = d_kf + 0.6 * abs(normalize_angle(c['angle'] - d_bear))
+                        if sc < best_score:
+                            best_score = sc
+                            best_dk = dk
+                            best_cand = c
+
+            if best_dk is not None and best_cand is not None:
+                best_dk['kf'].update(best_cand['xo'], best_cand['yo'])
+                best_dk['last_meas_mono'] = now
+                best_dk['last_cam_mono'] = now
+                used_cand_ids.add(id(best_cand))
+            else:
+                cand = min(
+                    pool,
+                    key=lambda c: (abs(c['range'] - d_dist) if d_dist > 0.3 else 0.5 * c['range'])
+                    + 1.2 * abs(normalize_angle(c['angle'] - d_bear))
+                    - (0.20 if c['type'] == 'TWO_LEG' else 0.0),
+                )
+                if cand['range'] <= self.max_detect_range:
+                    nkf = ConstantVelocityKalmanFilter2D(process_noise_accel=1.5, meas_noise_std=0.06)
+                    nkf.reset(cand['xo'], cand['yo'])
+                    self.distractor_kfs.append({
+                        'id': self._next_distractor_id,
+                        'kf': nkf,
+                        'last_meas_mono': now,
+                        'last_cam_mono': now,
+                    })
+                    self._next_distractor_id += 1
+                    used_cand_ids.add(id(cand))
+
+        if len(self.distractor_kfs) > self.max_distractor_tracks:
+            self.distractor_kfs.sort(key=lambda d: d['last_meas_mono'], reverse=True)
+            self.distractor_kfs = self.distractor_kfs[:self.max_distractor_tracks]
+
+    @staticmethod
+    def _solve_assignment(cost_matrix: np.ndarray):
+        """1-to-1 optimal assignment with Hungarian solver (and greedy fallback if SciPy unavailable)."""
+        if linear_sum_assignment is not None:
+            r_ind, c_ind = linear_sum_assignment(cost_matrix)
+            return list(zip(r_ind.tolist(), c_ind.tolist()))
+        # Simple deterministic greedy fallback for small M x (N+M) matrices
+        n_rows, n_cols = cost_matrix.shape
+        used_r, used_c = set(), set()
+        pairs = []
+        entries = []
+        for r in range(n_rows):
+            for c in range(n_cols):
+                entries.append((float(cost_matrix[r, c]), r, c))
+        entries.sort(key=lambda x: x[0])
+        for _val, r, c in entries:
+            if r in used_r or c in used_c:
+                continue
+            used_r.add(r)
+            used_c.add(c)
+            pairs.append((r, c))
+            if len(used_r) == n_rows:
+                break
+        return pairs
+
+    def _assign_target_and_distractors(self, cands, target_gate: float, now: float):
+        """
+        Joint 1-to-1 assignment between [TARGET KF, distractor KFs...] and LiDAR leg candidates.
+        Prevents TARGET KF from stealing a following stranger's legs during 90-deg turns or close-follow!
+        """
+        if not self.kf.initialized or not cands:
+            return None
+
+        tx, ty = self.kf.pos
+        active_dks = [dk for dk in self.distractor_kfs if (now - dk['last_meas_mono']) <= self.distractor_timeout_sec]
+
+        # Dynamically tighten target gate when a stranger is walking very close beside the target
+        eff_target_gate = target_gate
+        if active_dks:
+            min_sep = min(math.hypot(dk['kf'].pos[0] - tx, dk['kf'].pos[1] - ty) for dk in active_dks)
+            if min_sep < 1.30:
+                eff_target_gate = min(eff_target_gate, max(0.32, 0.48 * min_sep))
+
+        tracks = [('target', self.kf, eff_target_gate)] + [
+            ('distractor', dk, self.kf_assoc_gate) for dk in active_dks
+        ]
+        m = len(tracks)
+        n = len(cands)
+        big_cost = 1e5
+        cost = np.full((m, n + m), big_cost, dtype=float)
+
+        for ti, (kind, obj, gate) in enumerate(tracks):
+            px, py = obj.pos if kind == 'target' else obj['kf'].pos
+            for ci, c in enumerate(cands):
+                d_pred = math.hypot(c['xo'] - px, c['yo'] - py)
+                if d_pred <= gate:
+                    cost[ti, ci] = max(0.0, d_pred - (0.12 if c['type'] == 'TWO_LEG' else 0.0))
+            # Dummy "unmatched" column for track ti so out-of-gate tracks stay unmatched cleanly
+            cost[ti, n + ti] = gate + 0.05
+
+        assignments = self._solve_assignment(cost)
+        matched_target = None
+        for ti, ci in assignments:
+            if ci >= n or cost[ti, ci] >= big_cost * 0.5:
+                continue
+            cand = cands[ci]
+            kind, obj, _gate = tracks[ti]
+            if kind == 'target':
+                matched_target = cand
+            else:
+                obj['kf'].update(cand['xo'], cand['yo'])
+                obj['last_meas_mono'] = now
+        return matched_target
+
+    def _is_candidate_near_distractor(self, xo: float, yo: float, now: float) -> bool:
+        """Return True if a 360-deg LiDAR footstep belongs to a tracked stranger rather than the lost target."""
+        if not self.distractor_kfs:
+            return False
+        d_target = (
+            math.hypot(xo - self.last_known_human_odom[0], yo - self.last_known_human_odom[1])
+            if self.last_known_human_odom is not None
+            else 99.0
+        )
+        for dk in self.distractor_kfs:
+            if (now - dk['last_meas_mono']) > self.distractor_timeout_sec:
+                continue
+            d_dist = math.hypot(xo - dk['kf'].pos[0], yo - dk['kf'].pos[1])
+            if d_dist <= 0.55 and d_dist < (d_target - 0.15):
+                return True
+        return False
+
     def _update_nearby_footstep(self, msg: LaserScan, now: float, active_search_allowed: bool):
         """
         Detect whether a human footstep/leg cluster (360-deg LiDAR) is still nearby around the
@@ -321,6 +515,9 @@ class FusedHumanTracker(Node):
         for c in cands_360:
             xo, yo = self._base_to_odom(c['xb'], c['yb'])
             c['xo'], c['yo'] = xo, yo
+            # Never rotate camera search toward a known following stranger's footsteps!
+            if self._is_candidate_near_distractor(xo, yo, now):
+                continue
             r = c['range']
             if has_recent_pos:
                 d_last = math.hypot(xo - self.last_known_human_odom[0], yo - self.last_known_human_odom[1])
@@ -510,6 +707,15 @@ class FusedHumanTracker(Node):
         cam_visible = cam_locked and bool(self.cam_data.get('visible', False))
         cam_occluded = cam_locked and last_cam_occluded
         cam_num_people = int(self.cam_data.get('num_people', 0)) if cam_fresh else 0
+        cam_distractors = self.cam_data.get('distractors', []) if cam_fresh else []
+        if not isinstance(cam_distractors, list):
+            cam_distractors = []
+        crowd_present = (cam_num_people >= 2) or (len(cam_distractors) > 0) or bool(
+            self.cam_data.get('crowd_guard', False) if cam_fresh else False
+        )
+
+        # Keep distractor KFs predicted & pruned even if target KF is temporarily cleared (LOST/OCCLUDED)
+        self._predict_and_prune_distractors(dt, now)
 
         # Estimate current distance from KF to detect close-range (< 1.25m) camera-blind zone
         est_dist = 99.0
@@ -568,7 +774,7 @@ class FusedHumanTracker(Node):
         for c in cands:
             c['xo'], c['yo'] = self._base_to_odom(c['xb'], c['yb'])
 
-        # Predict KF forward: damp velocity strongly when coasting so KF never drifts away to 4.8m!
+        # Predict target KF forward: damp velocity strongly when coasting so KF never drifts away to 4.8m!
         if self.kf.initialized:
             since_meas = 99.0 if self.last_meas_mono is None else (now - self.last_meas_mono)
             if self.mode == 'OCCLUDED_COAST' or since_meas >= 0.25:
@@ -584,11 +790,35 @@ class FusedHumanTracker(Node):
             cam_bearing = float(self.cam_data['bearing_base_rad'])
             cam_dist = float(self.cam_data.get('coarse_dist_m', 0.0))
 
+            # Tighten camera cone when another person is in frame to stop adjacent legs from entering cone
+            eff_cone = min(self.cam_angle_gate_rad, self.crowd_cam_angle_gate_rad) if crowd_present else self.cam_angle_gate_rad
+
             # Keep ONLY LiDAR leg clusters inside the camera's target bearing cone
             in_cone = [
                 c for c in cands
-                if abs(normalize_angle(c['angle'] - cam_bearing)) <= self.cam_angle_gate_rad
+                if abs(normalize_angle(c['angle'] - cam_bearing)) <= eff_cone
             ]
+
+            # Exclude clusters that clearly align better with a camera-detected stranger than with TARGET
+            if in_cone and cam_distractors:
+                clean_cone = []
+                for c in in_cone:
+                    ang_target = abs(normalize_angle(c['angle'] - cam_bearing))
+                    claimed_by_stranger = False
+                    for dr in cam_distractors:
+                        try:
+                            d_bear = float(dr['bearing_base_rad'])
+                        except Exception:
+                            continue
+                        if abs(normalize_angle(d_bear - cam_bearing)) >= math.radians(7.0):
+                            ang_dr = abs(normalize_angle(c['angle'] - d_bear))
+                            if ang_dr + math.radians(1.5) < ang_target:
+                                claimed_by_stranger = True
+                                break
+                    if not claimed_by_stranger:
+                        clean_cone.append(c)
+                in_cone = clean_cone
+
             if in_cone:
                 if self.kf.initialized:
                     px, py = self.kf.pos
@@ -596,37 +826,40 @@ class FusedHumanTracker(Node):
                     # This completely prevents 1-frame teleports to 4.5m background furniture!
                     near_cands = [c for c in in_cone if math.hypot(c['xo'] - px, c['yo'] - py) <= 0.90]
                     if near_cands:
-                        # Escape static background-object trap (e.g. chair/column at 2.5-3.3m while
-                        # the real follower stands right in front at 1.0m inside the camera cone!):
-                        kf_r = math.hypot(*self._odom_to_base(px, py))
-                        fg_pool = [c for c in in_cone if c['type'] == 'TWO_LEG']
-                        if not fg_pool and cam_num_people <= 1:
-                            fg_pool = in_cone
-                        fg_best = min(fg_pool, key=lambda c: c['range']) if fg_pool else None
+                        # Escape static background-object trap ONLY when alone (NEVER jump to a closer
+                        # foreground cluster when another person is present in the frame!)
                         override_done = False
-                        if fg_best is not None and (kf_r - fg_best['range']) >= 0.65:
-                            cam_confirms = (cam_dist > 0.3) and (
-                                abs(fg_best['range'] - cam_dist) <= abs(kf_r - cam_dist) - 0.45
-                            )
-                            static_far_trap = (
-                                (cam_num_people <= 1)
-                                and (kf_r >= 2.2)
-                                and (self.smoothed_human_speed < 0.08)
-                                and (fg_best['type'] == 'TWO_LEG')
-                            )
-                            if cam_confirms or static_far_trap:
-                                self._fg_override_count += 1
-                                if self._fg_override_count >= 3:
-                                    matched = fg_best
-                                    self.kf.reset(fg_best['xo'], fg_best['yo'])
+                        if not crowd_present:
+                            kf_r = math.hypot(*self._odom_to_base(px, py))
+                            fg_pool = [c for c in in_cone if c['type'] == 'TWO_LEG']
+                            if not fg_pool and cam_num_people <= 1:
+                                fg_pool = in_cone
+                            fg_best = min(fg_pool, key=lambda c: c['range']) if fg_pool else None
+                            if fg_best is not None and (kf_r - fg_best['range']) >= 0.65:
+                                cam_confirms = (cam_dist > 0.3) and (
+                                    abs(fg_best['range'] - cam_dist) <= abs(kf_r - cam_dist) - 0.45
+                                )
+                                static_far_trap = (
+                                    (cam_num_people <= 1)
+                                    and (kf_r >= 2.2)
+                                    and (self.smoothed_human_speed < 0.08)
+                                    and (fg_best['type'] == 'TWO_LEG')
+                                )
+                                if cam_confirms or static_far_trap:
+                                    self._fg_override_count += 1
+                                    if self._fg_override_count >= 3:
+                                        matched = fg_best
+                                        self.kf.reset(fg_best['xo'], fg_best['yo'])
+                                        self._fg_override_count = 0
+                                        self._relock_cand = None
+                                        self._relock_count = 0
+                                        override_done = True
+                                        self.get_logger().info(
+                                            f'[FG-OVERRIDE] Thoat bay vat nen {kf_r:.2f}m -> '
+                                            f'{fg_best["type"]} o {fg_best["range"]:.2f}m (cam={cam_dist:.2f}m)'
+                                        )
+                                else:
                                     self._fg_override_count = 0
-                                    self._relock_cand = None
-                                    self._relock_count = 0
-                                    override_done = True
-                                    self.get_logger().info(
-                                        f'[FG-OVERRIDE] Thoat bay vat nen {kf_r:.2f}m -> '
-                                        f'{fg_best["type"]} o {fg_best["range"]:.2f}m (cam={cam_dist:.2f}m)'
-                                    )
                             else:
                                 self._fg_override_count = 0
                         else:
@@ -671,24 +904,34 @@ class FusedHumanTracker(Node):
                                       - (0.25 if c['type'] == 'TWO_LEG' else 0.0)
                     )
 
+            # Update lightweight distractor KFs from remaining LiDAR legs matching camera distractors
+            if cam_distractors:
+                self._update_distractors_from_camera(cam_distractors, cands, matched, now)
+
         # ---------------- Mode 2: OCCLUDED_COAST ----------------
         elif self.mode == 'OCCLUDED_COAST':
-            # Do NOT update KF with crossing passerby legs! Coast cleanly up to occluded_coast_sec.
+            # Do NOT update TARGET KF with crossing passerby legs! Coast cleanly up to occluded_coast_sec,
+            # while still tracking the blocking stranger's legs into distractor_kfs!
             matched = None
+            if cam_distractors:
+                self._update_distractors_from_camera(cam_distractors, cands, None, now)
 
         # ---------------- Mode 3: LIDAR_CORNER_BRIDGE / LIDAR_CLOSE_FOLLOW ----------------
         elif self.mode in ('LIDAR_CORNER_BRIDGE', 'LIDAR_CLOSE_FOLLOW'):
             if self.kf.initialized and cands:
-                px, py = self.kf.pos
-                gate = 0.70 if self.mode == 'LIDAR_CLOSE_FOLLOW' else self.kf_assoc_gate
-                best_cost = 1e9
-                for c in cands:
-                    d_pred = math.hypot(c['xo'] - px, c['yo'] - py)
-                    if d_pred <= gate:
-                        cost = d_pred - (0.12 if c['type'] == 'TWO_LEG' else 0.0)
-                        if cost < best_cost:
-                            best_cost = cost
-                            matched = c
+                base_gate = 0.70 if self.mode == 'LIDAR_CLOSE_FOLLOW' else self.kf_assoc_gate
+                if self.distractor_kfs:
+                    matched = self._assign_target_and_distractors(cands, base_gate, now)
+                else:
+                    px, py = self.kf.pos
+                    best_cost = 1e9
+                    for c in cands:
+                        d_pred = math.hypot(c['xo'] - px, c['yo'] - py)
+                        if d_pred <= base_gate:
+                            cost = d_pred - (0.12 if c['type'] == 'TWO_LEG' else 0.0)
+                            if cost < best_cost:
+                                best_cost = cost
+                                matched = c
 
         # ---------------- Mode 4: LIDAR_ONLY (optional fallback) ----------------
         elif self.mode == 'LIDAR_ONLY':
@@ -801,6 +1044,7 @@ class FusedHumanTracker(Node):
             'human_v_mps': round(human_v, 3),
             'robot_v_mps': round(self.robot_vx, 3),
             'match_type': self.last_match_type,
+            'active_distractors': len(self.distractor_kfs),
             'nearby_leg_found': bool(self.nearby_leg_found),
             'nearby_leg_dist_m': round(self.nearby_leg_dist, 3) if self.nearby_leg_found else 0.0,
             'nearby_leg_angle_rad': round(self.nearby_leg_angle, 4) if self.nearby_leg_found else round(math.pi, 4),
@@ -844,11 +1088,38 @@ class FusedHumanTracker(Node):
         m.color.a = 0.95
         self.pub_marker.publish(m)
 
+        # Also visualize tracked distractors (orange cylinders) in RViz2
+        for slot in range(self.max_distractor_tracks):
+            dm = Marker()
+            dm.header.frame_id = 'odom'
+            dm.header.stamp = stamp
+            dm.ns = 'fused_distractors'
+            dm.id = slot
+            if slot < len(self.distractor_kfs):
+                dx, dy = self.distractor_kfs[slot]['kf'].pos
+                dm.type = Marker.CYLINDER
+                dm.action = Marker.ADD
+                dm.pose.position.x = dx
+                dm.pose.position.y = dy
+                dm.pose.position.z = 0.45
+                dm.pose.orientation.w = 1.0
+                dm.scale.x = 0.34
+                dm.scale.y = 0.34
+                dm.scale.z = 0.90
+                dm.color.r, dm.color.g, dm.color.b, dm.color.a = 1.0, 0.35, 0.05, 0.70
+            else:
+                dm.action = Marker.DELETE
+            self.pub_marker.publish(dm)
+
 
 def main():
     parser = argparse.ArgumentParser(description='Block 2B: Camera-Guided 360-deg LiDAR Human Tracker.')
     parser.add_argument('--cam-angle-gate-deg', type=float, default=18.0,
-                        help='Half-width of camera angular cone for LiDAR leg gating (default: 18 deg)')
+                        help='Half-width of camera angular cone for LiDAR leg gating when alone (default: 18 deg)')
+    parser.add_argument('--crowd-cam-angle-gate-deg', type=float, default=12.0,
+                        help='Tighter camera cone half-width when >=2 people are present (default: 12 deg)')
+    parser.add_argument('--distractor-timeout-sec', type=float, default=3.5,
+                        help='Max seconds to maintain a LiDAR distractor KF without measurement (default: 3.5)')
     parser.add_argument('--assoc-gate', type=float, default=0.75,
                         help='Nearest-neighbor gate radius (m) during corner bridging / lidar-only')
     parser.add_argument('--max-range', type=float, default=3.8,

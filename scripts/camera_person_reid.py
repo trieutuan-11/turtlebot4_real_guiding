@@ -45,8 +45,58 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 DEFAULT_YOLO_CANDIDATES = [
     os.path.join(REPO_DIR, 'yolov8n.pt'),
     os.path.expanduser('~/workspaces/turtlebot4_ws/yolov8n.pt'),
+    os.path.expanduser('~/Turtlebot4/yolov8n.pt'),
     'yolov8n.pt',
 ]
+
+# Lazy-loaded lightweight MobileNetV3-Small deep visual embedding (7-12ms on CPU)
+# Helps separate people wearing similar-colored jackets (e.g. two black jackets!)
+_DEEP_REID_INITIALIZED = False
+_DEEP_REID_NET = None
+_DEEP_REID_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
+_DEEP_REID_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
+
+
+def _get_deep_reid_net():
+    global _DEEP_REID_INITIALIZED, _DEEP_REID_NET
+    if _DEEP_REID_INITIALIZED:
+        return _DEEP_REID_NET
+    _DEEP_REID_INITIALIZED = True
+    try:
+        import torch
+        import torchvision.models as tv_models
+        weights = tv_models.MobileNet_V3_Small_Weights.DEFAULT
+        net = tv_models.mobilenet_v3_small(weights=weights)
+        net.classifier = torch.nn.Identity()
+        net.eval()
+        _DEEP_REID_NET = (torch, net)
+    except Exception:
+        _DEEP_REID_NET = None
+    return _DEEP_REID_NET
+
+
+def extract_deep_embedding(frame_bgr: np.ndarray, box):
+    """Extract L2-normalized 576-d MobileNetV3-Small embedding (~7ms CPU); returns None if unavailable."""
+    pair = _get_deep_reid_net()
+    if pair is None:
+        return None
+    torch_mod, net = pair
+    h_img, w_img = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = [int(v) for v in box]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w_img, x2), min(h_img, y2)
+    if (x2 - x1) < 16 or (y2 - y1) < 24:
+        return None
+    crop = frame_bgr[y1:y2, x1:x2]
+    rgb = cv2.cvtColor(cv2.resize(crop, (80, 160), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB)
+    arr = rgb.astype(np.float32).transpose(2, 0, 1) / 255.0
+    arr = (arr - _DEEP_REID_MEAN) / _DEEP_REID_STD
+    with torch_mod.no_grad():
+        vec = net(torch_mod.from_numpy(arr).unsqueeze(0))[0].numpy().astype(np.float32)
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-8:
+        return None
+    return vec / norm
 
 
 def normalize_angle(a: float) -> float:
@@ -82,16 +132,15 @@ def bgr_to_image_msg(frame: np.ndarray, stamp, frame_id: str = 'oakd_rgb_camera_
     return msg
 
 
-def extract_appearance_feature(frame_bgr: np.ndarray, box):
+def extract_appearance_feature(frame_bgr: np.ndarray, box, use_deep: bool = True):
     """
-    Extract illumination-invariant 2-part appearance descriptor (torso + legs):
-      - CIE Lab (a*, b*) chrominance histogram: stays stable when walking from
-        dim lab rooms into bright corridor overhead lighting.
-      - HSV Saturation histogram: strongly separates colorful clothing (e.g. red/blue)
-        from neutral/dark jackets (brown/black/gray/beige).
-      - Mean CIE Lab L* lightness (gentle weight).
-    Automatically adjusts vertical torso crop for TurtleBot 4's low rear camera
-    (both full-body and top-clipped close-up frames).
+    Extract illumination- & outfit-discriminative 2-part appearance descriptor (torso + legs):
+      - CIE Lab (a*, b*) chrominance histogram
+      - CIE Lab L* lightness histogram + mean (separates black vs gray vs white clothing!)
+      - HSV Saturation histogram
+      - Upper-vs-lower lightness contrast (e.g. dark jacket + light jeans vs all-black outfit)
+      - Optional lightweight MobileNetV3-Small visual embedding (~7ms CPU) for texture/identity
+    Automatically adjusts vertical torso/pants crops for TurtleBot 4's low rear camera.
     """
     h_img, w_img = frame_bgr.shape[:2]
     x1, y1, x2, y2 = [int(v) for v in box]
@@ -101,30 +150,28 @@ def extract_appearance_feature(frame_bgr: np.ndarray, box):
     if bw < 16 or bh < 24:
         return None
 
-    # Inner core horizontally (22%..78%) avoids background walls on sides
-    cx1 = x1 + int(0.22 * bw)
-    cx2 = x1 + int(0.78 * bw)
+    # Inner core horizontally (20%..80%) avoids background walls on sides
+    cx1 = x1 + int(0.20 * bw)
+    cx2 = x1 + int(0.80 * bw)
 
-    # Low-mounted TurtleBot 4 camera: head occupies top ~34% unless cropped off top edge.
-    # When BOTH top and bottom are clipped (< 0.85m very close), pants occupy the lower
-    # 50-80% while the jacket shifts up near the very top edge.
+    # Low-mounted TurtleBot 4 camera: head occupies top ~32% unless cropped off top edge.
     top_clipped = (y1 <= 10)
     bottom_clipped = (y2 >= h_img - 12)
     if top_clipped and bottom_clipped:
         uy1 = y1 + int(0.05 * bh)
         uy2 = y1 + int(0.42 * bh)
-        ly1 = y1 + int(0.48 * bh)
-        ly2 = y1 + int(0.92 * bh)
+        ly1 = y1 + int(0.52 * bh)
+        ly2 = y1 + int(0.94 * bh)
     elif top_clipped:
-        uy1 = y1 + int(0.16 * bh)
-        uy2 = y1 + int(0.56 * bh)
-        ly1 = y1 + int(0.56 * bh)
-        ly2 = y1 + int(0.92 * bh)
-    else:
-        uy1 = y1 + int(0.34 * bh)
-        uy2 = y1 + int(0.70 * bh)
-        ly1 = y1 + int(0.70 * bh)
+        uy1 = y1 + int(0.14 * bh)
+        uy2 = y1 + int(0.54 * bh)
+        ly1 = y1 + int(0.58 * bh)
         ly2 = y1 + int(0.95 * bh)
+    else:
+        uy1 = y1 + int(0.32 * bh)
+        uy2 = y1 + int(0.68 * bh)
+        ly1 = y1 + int(0.72 * bh)
+        ly2 = y1 + int(0.96 * bh)
 
     upper = frame_bgr[uy1:uy2, cx1:cx2]
     lower = frame_bgr[ly1:ly2, cx1:cx2]
@@ -135,47 +182,79 @@ def extract_appearance_feature(frame_bgr: np.ndarray, box):
         lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB)
         h_ab = cv2.calcHist([lab], [1, 2], None, [20, 20], [70, 210, 70, 210])
         cv2.normalize(h_ab, h_ab, alpha=1.0, norm_type=cv2.NORM_L1)
+        h_l = cv2.calcHist([lab], [0], None, [16], [0, 256])
+        cv2.normalize(h_l, h_l, alpha=1.0, norm_type=cv2.NORM_L1)
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
         h_s = cv2.calcHist([hsv], [1], None, [12], [0, 256])
         cv2.normalize(h_s, h_s, alpha=1.0, norm_type=cv2.NORM_L1)
         l_mean = float(np.mean(lab[:, :, 0])) / 255.0
-        return h_ab.astype(np.float32), h_s.astype(np.float32), l_mean
+        return h_ab.astype(np.float32), h_s.astype(np.float32), h_l.astype(np.float32), l_mean
 
-    u_ab, u_s, u_l = _desc(upper)
-    l_ab, l_s, l_l = _desc(lower)
+    u_ab, u_s, u_lh, u_l = _desc(upper)
+    l_ab, l_s, l_lh, l_l = _desc(lower)
+    emb = extract_deep_embedding(frame_bgr, (x1, y1, x2, y2)) if use_deep else None
 
     return {
         'upper': u_ab,
         'lower': l_ab,
         'u_sat': u_s,
         'l_sat': l_s,
+        'u_lhist': u_lh,
+        'l_lhist': l_lh,
         'u_val': u_l,
         'l_val': l_l,
+        'emb': emb,
     }
+
+
+def compare_appearance_detailed(feat_a, feat_b, upper_only: bool = False):
+    """Return (total_sim, upper_sim, lower_sim, emb_sim) all in [0.0, 1.0]."""
+    if feat_a is None or feat_b is None:
+        return 0.0, 0.0, 0.0, 0.0
+
+    def _part(ab_a, s_a, lh_a, l_a, ab_b, s_b, lh_b, l_b):
+        sim_ab = 1.0 - float(cv2.compareHist(ab_a, ab_b, cv2.HISTCMP_BHATTACHARYYA))
+        sim_s = 1.0 - float(cv2.compareHist(s_a, s_b, cv2.HISTCMP_BHATTACHARYYA))
+        sim_l = 1.0 - abs(l_a - l_b)
+        if lh_a is not None and lh_b is not None:
+            sim_lh = 1.0 - float(cv2.compareHist(lh_a, lh_b, cv2.HISTCMP_BHATTACHARYYA))
+            return max(0.0, min(1.0, 0.42 * sim_ab + 0.16 * sim_s + 0.28 * sim_lh + 0.14 * sim_l))
+        return max(0.0, min(1.0, 0.65 * sim_ab + 0.25 * sim_s + 0.10 * sim_l))
+
+    sim_u = _part(
+        feat_a['upper'], feat_a['u_sat'], feat_a.get('u_lhist'), feat_a['u_val'],
+        feat_b['upper'], feat_b['u_sat'], feat_b.get('u_lhist'), feat_b['u_val'],
+    )
+    sim_l = _part(
+        feat_a['lower'], feat_a['l_sat'], feat_a.get('l_lhist'), feat_a['l_val'],
+        feat_b['lower'], feat_b['l_sat'], feat_b.get('l_lhist'), feat_b['l_val'],
+    )
+    # Upper-vs-lower lightness contrast catches dark-top+light-pants vs all-dark outfits
+    c_a = feat_a['l_val'] - feat_a['u_val']
+    c_b = feat_b['l_val'] - feat_b['u_val']
+    sim_contrast = max(0.0, 1.0 - abs(c_a - c_b) * 1.6)
+
+    if upper_only:
+        color_sim = sim_u
+    else:
+        # Part-mismatch sensitive: strongly penalizes if EITHER upper OR lower clearly differs
+        color_sim = max(0.0, min(1.0, 0.40 * sim_u + 0.35 * sim_l + 0.15 * min(sim_u, sim_l) + 0.10 * sim_contrast))
+
+    emb_a = feat_a.get('emb')
+    emb_b = feat_b.get('emb')
+    if emb_a is not None and emb_b is not None:
+        emb_sim = max(0.0, min(1.0, float(np.dot(emb_a, emb_b))))
+        total = max(0.0, min(1.0, 0.55 * color_sim + 0.45 * emb_sim))
+    else:
+        emb_sim = -1.0
+        total = color_sim
+    return total, sim_u, sim_l, emb_sim
 
 
 def compare_appearance(feat_a, feat_b, upper_only: bool = False) -> float:
     """Return similarity in [0.0, 1.0] (1.0 = identical clothing appearance)."""
-    if feat_a is None or feat_b is None:
-        return 0.0
-
-    def _part(ab_a, s_a, l_a, ab_b, s_b, l_b):
-        sim_ab = 1.0 - float(cv2.compareHist(ab_a, ab_b, cv2.HISTCMP_BHATTACHARYYA))
-        sim_s = 1.0 - float(cv2.compareHist(s_a, s_b, cv2.HISTCMP_BHATTACHARYYA))
-        sim_l = 1.0 - abs(l_a - l_b)
-        return max(0.0, min(1.0, 0.65 * sim_ab + 0.25 * sim_s + 0.10 * sim_l))
-
-    sim_u = _part(
-        feat_a['upper'], feat_a['u_sat'], feat_a['u_val'],
-        feat_b['upper'], feat_b['u_sat'], feat_b['u_val'],
-    )
-    if upper_only:
-        return sim_u
-    sim_l = _part(
-        feat_a['lower'], feat_a['l_sat'], feat_a['l_val'],
-        feat_b['lower'], feat_b['l_sat'], feat_b['l_val'],
-    )
-    return max(0.0, min(1.0, 0.72 * sim_u + 0.28 * sim_l))
+    total, _su, _sl, _emb = compare_appearance_detailed(feat_a, feat_b, upper_only=upper_only)
+    return total
 
 
 def update_appearance_ema(ref, cur, alpha: float = 0.06, update_lower: bool = True):
@@ -185,23 +264,46 @@ def update_appearance_ema(ref, cur, alpha: float = 0.06, update_lower: bool = Tr
     us = (1.0 - alpha) * ref['u_sat'] + alpha * cur['u_sat']
     cv2.normalize(u, u, alpha=1.0, norm_type=cv2.NORM_L1)
     cv2.normalize(us, us, alpha=1.0, norm_type=cv2.NORM_L1)
+
+    ulh = ref.get('u_lhist')
+    if ulh is not None and cur.get('u_lhist') is not None:
+        ulh = (1.0 - alpha) * ulh + alpha * cur['u_lhist']
+        cv2.normalize(ulh, ulh, alpha=1.0, norm_type=cv2.NORM_L1)
+        ulh = ulh.astype(np.float32)
+
     if update_lower:
         l = (1.0 - alpha) * ref['lower'] + alpha * cur['lower']
         ls = (1.0 - alpha) * ref['l_sat'] + alpha * cur['l_sat']
         cv2.normalize(l, l, alpha=1.0, norm_type=cv2.NORM_L1)
         cv2.normalize(ls, ls, alpha=1.0, norm_type=cv2.NORM_L1)
         l_val = (1.0 - alpha) * ref['l_val'] + alpha * cur['l_val']
+        llh = ref.get('l_lhist')
+        if llh is not None and cur.get('l_lhist') is not None:
+            llh = (1.0 - alpha) * llh + alpha * cur['l_lhist']
+            cv2.normalize(llh, llh, alpha=1.0, norm_type=cv2.NORM_L1)
+            llh = llh.astype(np.float32)
     else:
         l = ref['lower']
         ls = ref['l_sat']
         l_val = ref['l_val']
+        llh = ref.get('l_lhist')
+
+    emb = ref.get('emb')
+    if emb is not None and cur.get('emb') is not None:
+        emb_new = (1.0 - alpha) * emb + alpha * cur['emb']
+        nrm = float(np.linalg.norm(emb_new))
+        emb = (emb_new / nrm).astype(np.float32) if nrm > 1e-8 else emb
+
     return {
         'upper': u.astype(np.float32),
         'lower': l.astype(np.float32),
         'u_sat': us.astype(np.float32),
         'l_sat': ls.astype(np.float32),
+        'u_lhist': ulh,
+        'l_lhist': llh,
         'u_val': (1.0 - alpha) * ref['u_val'] + alpha * cur['u_val'],
         'l_val': l_val,
+        'emb': emb,
     }
 
 
