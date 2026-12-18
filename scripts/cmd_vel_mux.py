@@ -17,26 +17,43 @@ import time
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
+from std_msgs.msg import Bool
 
 
 class CmdVelMux(Node):
     def __init__(self):
         super().__init__('cmd_vel_mux')
         self.align_timeout_sec = 0.35
+        self.hold_timeout_sec = 1.0
         self.last_align_mono = 0.0
+        self.hold_nav = False
+        self.last_hold_mono = 0.0
 
         self.pub_out = self.create_publisher(Twist, '/cmd_vel', 10)
         self.sub_align = self.create_subscription(Twist, '/cmd_vel_align', self._on_align, 10)
         self.sub_nav = self.create_subscription(Twist, '/cmd_vel_nav_out', self._on_nav, 10)
-        self.get_logger().info('cmd_vel_mux active: /cmd_vel_align (HIGH) > /cmd_vel_nav_out (NAV2) -> /cmd_vel')
+        self.sub_hold = self.create_subscription(Bool, '/cmd_vel_mux/hold_nav', self._on_hold_nav, 10)
+        self.get_logger().info('cmd_vel_mux active: /cmd_vel_align (HIGH) > /cmd_vel_nav_out (NAV2, hold-aware) -> /cmd_vel')
+
+    def _on_hold_nav(self, msg: Bool):
+        now = time.monotonic()
+        new_hold = bool(msg.data)
+        if new_hold and (not self.hold_nav):
+            # Single stop pulse on rising edge (never spams /cmd_vel so manual teleop stays free!)
+            self.pub_out.publish(Twist())
+        self.hold_nav = new_hold
+        self.last_hold_mono = now
 
     def _on_align(self, msg: Twist):
         self.last_align_mono = time.monotonic()
         self.pub_out.publish(msg)
 
     def _on_nav(self, msg: Twist):
-        if (time.monotonic() - self.last_align_mono) <= self.align_timeout_sec:
+        now = time.monotonic()
+        if (now - self.last_align_mono) <= self.align_timeout_sec:
             return  # Yield exclusively to ALIGN_CAMERA rotation
+        if self.hold_nav and (now - self.last_hold_mono) <= self.hold_timeout_sec:
+            return  # Drop Nav2 in-place rotation while supervisor is holding at WAIT_*
         self.pub_out.publish(msg)
 
 

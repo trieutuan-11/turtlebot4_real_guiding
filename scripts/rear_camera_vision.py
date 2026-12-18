@@ -139,6 +139,13 @@ class RearCameraVisionNode(Node):
         self.pending_lock_center = False
         self.active_zone_name = ''
         self.last_detections = []
+        self.last_yolo_mono = 0.0
+        self.yolo_min_period_sec = 0.16
+        self.last_matched_idx = None
+        self.last_matched_sim = 0.0
+        self.last_occluded = False
+        self.last_in_crowd_guard = False
+        self.last_payload = None
 
         # Frame & FPS tracking
         self.latest_frame = None
@@ -288,7 +295,7 @@ class RearCameraVisionNode(Node):
         self.latest_frame = None
         self.process_frame(frame)
 
-    def _run_yolo_people(self, frame: np.ndarray):
+    def _run_yolo_people(self, frame: np.ndarray, use_deep: bool = True):
         img_h, img_w = frame.shape[:2]
         results = self.model.predict(
             frame, classes=[0], conf=self.conf_threshold, imgsz=self.yolo_imgsz, verbose=False
@@ -298,7 +305,7 @@ class RearCameraVisionNode(Node):
             for b in results[0].boxes:
                 xyxy = b.xyxy[0].cpu().numpy().tolist()
                 conf = float(b.conf[0].cpu().numpy())
-                feat = extract_appearance_feature(frame, xyxy)
+                feat = extract_appearance_feature(frame, xyxy, use_deep=use_deep)
                 if feat is None:
                     continue
                 x1, y1, x2, y2 = xyxy
@@ -351,6 +358,11 @@ class RearCameraVisionNode(Node):
         self.distractor_gallery = []
         self.ignored_hand_until = 0.0
         self.active_zone_name = ''
+        self.last_matched_idx = None
+        self.last_matched_sim = 0.0
+        self.last_occluded = False
+        self.last_in_crowd_guard = False
+        self.last_yolo_mono = 0.0
 
     @staticmethod
     def _appearance_sim_detailed(ref_feat, det, img_h: int):
@@ -422,7 +434,7 @@ class RearCameraVisionNode(Node):
                     best_gsim = gsim
                     best_g = g
             if best_g is not None and best_gsim >= 0.62:
-                best_g['feat'] = update_appearance_ema(best_g['feat'], det['feat'], alpha=0.15)
+                best_g['feat'] = update_appearance_ema(best_g['feat'], det['feat'], alpha=0.05)
                 best_g['last_seen'] = now
                 best_g['cx'] = det['cx']
             else:
@@ -593,17 +605,15 @@ class RearCameraVisionNode(Node):
         img_h, img_w = frame.shape[:2]
         self.last_display_size = (img_w, img_h)
 
-        # ---- 1. Smart-scheduled YOLOv8n Person Re-ID (run BEFORE gesture gating so target box is fresh) ----
-        # Run every 2 frames when locked (keeps ~8-10 FPS on CPU even while recording rosbag!),
-        # every frame on pending lock request, every 3 frames when unlocked.
-        run_yolo = (
-            (self.pending_lock_point is not None)
-            or self.pending_lock_center
-            or (self.locked and (self.frame_idx % 2 == 0 or not self.last_detections))
-            or (not self.locked and self.frame_idx % 3 == 0)
-        )
+        # ---- 1. Time-gated YOLOv8n Person Re-ID (runs 100% of frames at <=6 Hz, no stale reuse/publish!) ----
+        pending_lock = (self.pending_lock_point is not None) or self.pending_lock_center
+        yolo_period = self.yolo_min_period_sec if self.locked else 0.35
+        run_yolo = pending_lock or ((now - self.last_yolo_mono) >= yolo_period)
+        force_publish = False
+
         if run_yolo:
-            self.last_detections = self._run_yolo_people(frame)
+            self.last_yolo_mono = now
+            self.last_detections = self._run_yolo_people(frame, use_deep=(self.locked or pending_lock))
         detections = self.last_detections
 
         # Handle manual / remote lock requests
@@ -611,6 +621,7 @@ class RearCameraVisionNode(Node):
             px, py = self.pending_lock_point
             if self._lock_person_at(px, py, detections, img_w, img_h, now):
                 self.pending_lock_point = None
+                force_publish = True
         elif self.pending_lock_center and detections:
             chosen_idx = min(
                 range(len(detections)),
@@ -621,162 +632,175 @@ class RearCameraVisionNode(Node):
                 '[RE-ID] Da khoa muc tieu vao nguoi giua khung hinh!',
             )
             self.pending_lock_center = False
+            force_publish = True
 
-        # Match locked target (with Anchor Feature, Crowd Cooldown, Negative Distractor Gallery & Ambiguity Guard)
-        self._prune_distractor_gallery(now)
-        matched_idx = None
-        matched_sim = 0.0
-        occluded = False
-        if self.locked and len(detections) >= 2:
-            self.last_crowd_mono = now
-        in_crowd_guard = (
-            (len(detections) >= 2)
-            or ((now - self.last_crowd_mono) <= self.crowd_cooldown_sec)
-            or (self.occluded_streak > 0)
-        )
+        # Match locked target ONLY on fresh YOLO frames (never forge last_seen_time on stale detections!)
+        matched_idx = self.last_matched_idx
+        matched_sim = self.last_matched_sim
+        occluded = self.last_occluded
+        in_crowd_guard = self.last_in_crowd_guard
 
-        if self.locked and self.target_feat is not None and detections:
-            dt_missing = now - self.last_seen_time
-            needs_reacquire = self.target_was_absent or (dt_missing >= 0.65)
-            scored = []
-            for i, det in enumerate(detections):
-                app_sim, sim_u, sim_l, emb_sim = self._target_similarity_detailed(det, img_h)
-                stranger_sim = self._max_distractor_similarity(det, img_h)
-                dist_norm = math.hypot(det['cx'] - self.last_target_cx, det['cy'] - self.last_target_cy)
-                spatial_sim = max(0.0, 1.0 - dist_norm / (0.55 if dt_missing < 1.5 else 1.20))
-                # Penalize detections that match a memorized nearby stranger better than our target
-                stranger_pen = max(0.0, stranger_sim - app_sim) * 0.65 if stranger_sim >= 0.50 else 0.0
-                combined = (
-                    (0.72 * app_sim + 0.28 * spatial_sim)
-                    if (dt_missing < 1.5 and not self.target_was_absent)
-                    else (0.90 * app_sim + 0.10 * spatial_sim)
-                ) - stranger_pen
-                scored.append((i, app_sim, sim_u, sim_l, emb_sim, stranger_sim, dist_norm, spatial_sim, combined))
-
-            # If >=2 people have very similar clothing (< 0.08 gap) and target was seen recently,
-            # boost spatial continuity so ID does not flicker back-and-forth between twins!
-            if len(scored) >= 2 and (not needs_reacquire) and dt_missing < 1.0:
-                by_app = sorted(scored, key=lambda x: x[1], reverse=True)
-                if (by_app[0][1] - by_app[1][1]) < 0.08:
-                    scored = [
-                        (i, a, su, sl, em, st, dn, sp, 0.45 * a + 0.55 * sp - (max(0.0, st - a) * 0.50 if st >= 0.50 else 0.0))
-                        for (i, a, su, sl, em, st, dn, sp, _c) in scored
-                    ]
-
-            best_i, best_app, best_su, best_sl, best_emb, best_stranger, best_dnorm, _best_sp, _best_comb = max(
-                scored, key=lambda x: x[8]
-            )
-            best_det = detections[best_i]
-            _b_rad, _b_off, best_coarse_dist = self._compute_bearing_and_dist(best_det['box'], img_w, img_h)
-
-            # Treat a sudden large jump across the frame as a fresh re-acquisition too!
-            if (not needs_reacquire) and best_dnorm >= 0.32:
-                needs_reacquire = True
-
-            # Three-tier Re-ID threshold:
-            #   1) RE-ACQUISITION (target had left frame / sudden jump): STRICT (0.58) + deep emb floor +
-            #      part-mismatch check + reject tiny distant heads + 2-frame confirmation!
-            #      NEVER drops to relaxed threshold when a stranger enters an empty frame!
-            #   2) Crowd / within 5s crowd cooldown: STRICT (reid_threshold = 0.48)
-            #   3) Smooth continuous solo tracking (dt < 0.65s, same spot < 0.22): gentle 0.44
-            if needs_reacquire:
-                eff_thresh = max(self.reid_threshold, self.reacquire_threshold)
-            elif in_crowd_guard or best_dnorm >= 0.22:
-                eff_thresh = self.reid_threshold
-            else:
-                eff_thresh = min(self.reid_threshold, 0.44)
-
-            # Negative Distractor Margin Rejection (works across entire 180s session, even when alone!)
-            rejected_as_stranger = False
-            if best_stranger >= 0.52:
-                margin_req = 0.04 if (len(detections) == 1 and in_crowd_guard) else self.distractor_margin
-                if best_stranger > best_app + margin_req:
-                    rejected_as_stranger = True
-
-            # Extra strict checks during re-acquisition after target exited the camera frame:
-            reacquire_rejected = False
-            if needs_reacquire:
-                # Reject tiny far-away background heads (e.g. 5-6m down corridor)
-                if best_coarse_dist > 3.6 or best_det['area'] < 2800.0:
-                    reacquire_rejected = True
-                # Require MobileNetV3 embedding agreement when available (blocks black-jacket + backpack strangers!)
-                if best_emb >= 0.0 and best_emb < self.reacquire_min_emb:
-                    reacquire_rejected = True
-                # Require both torso & pants to be reasonably consistent on full boxes
-                bh_best = best_det['box'][3] - best_det['box'][1]
-                is_full_standing = bh_best >= 0.45 * img_h
-                if is_full_standing and min(best_su, best_sl) < 0.40:
-                    reacquire_rejected = True
-
-            candidate_passes = (
-                best_i is not None
-                and best_app >= eff_thresh
-                and (not rejected_as_stranger)
-                and (not reacquire_rejected)
+        if run_yolo:
+            self._prune_distractor_gallery(now)
+            matched_idx = None
+            matched_sim = 0.0
+            occluded = False
+            if self.locked and len(detections) >= 2:
+                self.last_crowd_mono = now
+            in_crowd_guard = (
+                (len(detections) >= 2)
+                or ((now - self.last_crowd_mono) <= self.crowd_cooldown_sec)
+                or (self.occluded_streak > 0)
             )
 
-            # Require 2 consecutive YOLO confirmations when re-acquiring after absence
-            if candidate_passes and needs_reacquire:
-                if run_yolo:
+            if self.locked and self.target_feat is not None and detections:
+                dt_missing = now - self.last_seen_time
+                needs_reacquire = self.target_was_absent or (dt_missing >= 0.65)
+                scored = []
+                for i, det in enumerate(detections):
+                    app_sim, sim_u, sim_l, emb_sim = self._target_similarity_detailed(det, img_h)
+                    stranger_sim = self._max_distractor_similarity(det, img_h)
+                    dist_norm = math.hypot(det['cx'] - self.last_target_cx, det['cy'] - self.last_target_cy)
+                    spatial_sim = max(0.0, 1.0 - dist_norm / (0.55 if dt_missing < 1.5 else 1.20))
+                    # Penalize detections that match a memorized nearby stranger better than our target
+                    stranger_pen = max(0.0, stranger_sim - app_sim) * 0.65 if stranger_sim >= 0.50 else 0.0
+                    # Keep spatial continuity strictly as a gentle tie-breaker (<= 15%), never overriding appearance!
+                    combined = (
+                        (0.85 * app_sim + 0.15 * spatial_sim)
+                        if (dt_missing < 1.5 and not self.target_was_absent)
+                        else (0.95 * app_sim + 0.05 * spatial_sim)
+                    ) - stranger_pen
+                    scored.append((i, app_sim, sim_u, sim_l, emb_sim, stranger_sim, dist_norm, spatial_sim, combined))
+
+                scored.sort(key=lambda x: x[8], reverse=True)
+                best_i, best_app, best_su, best_sl, best_emb, best_stranger, best_dnorm, _best_sp, _best_comb = scored[0]
+                best_det = detections[best_i]
+                _b_rad, _b_off, best_coarse_dist = self._compute_bearing_and_dist(best_det['box'], img_w, img_h)
+
+                # Treat a sudden large jump across the frame as a fresh re-acquisition too!
+                if (not needs_reacquire) and best_dnorm >= 0.32:
+                    needs_reacquire = True
+
+                # Contextual top-1 vs top-2 margin guard (ONLY when re-acquiring OR 2 boxes are close/overlapping)
+                ambiguous_rejected = False
+                if len(scored) >= 2:
+                    sec_i, sec_app = scored[1][0], scored[1][1]
+                    sec_det = detections[sec_i]
+                    boxes_close = (
+                        self._iou(best_det['box'], sec_det['box']) > 0.10
+                        or abs(best_det['cx'] - sec_det['cx']) < 0.15
+                    )
+                    if (needs_reacquire or boxes_close) and sec_app >= 0.45 and (best_app - sec_app) < 0.05:
+                        ambiguous_rejected = True
+
+                # Three-tier Re-ID threshold:
+                #   1) RE-ACQUISITION (target had left frame / occluded / jump): STRICT (0.58)
+                #   2) Crowd / within 5s crowd cooldown / larger move: STRICT (reid_threshold = 0.52)
+                #   3) Smooth continuous solo tracking (dt < 0.65s, same spot < 0.22): gentle 0.46 (preserves backlit!)
+                if needs_reacquire:
+                    eff_thresh = max(self.reid_threshold, self.reacquire_threshold)
+                elif in_crowd_guard or best_dnorm >= 0.22:
+                    eff_thresh = self.reid_threshold
+                else:
+                    eff_thresh = min(self.reid_threshold, 0.46)
+
+                # Negative Distractor Margin Rejection
+                rejected_as_stranger = False
+                if best_stranger >= 0.52:
+                    margin_req = 0.04 if (len(detections) == 1 and in_crowd_guard) else self.distractor_margin
+                    if best_stranger > best_app + margin_req:
+                        rejected_as_stranger = True
+
+                # Extra strict checks during re-acquisition after target exited / occlusion:
+                reacquire_rejected = False
+                if needs_reacquire:
+                    if best_coarse_dist > 3.6 or best_det['area'] < 2800.0:
+                        reacquire_rejected = True
+                    if best_emb >= 0.0 and best_emb < self.reacquire_min_emb:
+                        reacquire_rejected = True
+                    bh_best = best_det['box'][3] - best_det['box'][1]
+                    if bh_best >= 0.45 * img_h and min(best_su, best_sl) < 0.40:
+                        reacquire_rejected = True
+
+                candidate_passes_raw = (
+                    best_i is not None
+                    and best_app >= eff_thresh
+                    and (not rejected_as_stranger)
+                    and (not reacquire_rejected)
+                    and (not ambiguous_rejected)
+                )
+
+                # Separate reacquire confirmation pending from true occlusion failure!
+                reacquire_pending = False
+                if candidate_passes_raw and needs_reacquire:
                     if abs(best_det['cx'] - self.reacquire_cand_cx) <= 0.22:
                         self.reacquire_streak += 1
                     else:
                         self.reacquire_streak = 1
                     self.reacquire_cand_cx = best_det['cx']
-                if self.reacquire_streak < 2:
-                    candidate_passes = False
-            elif not candidate_passes:
-                self.reacquire_streak = 0
+                    if self.reacquire_streak < 2:
+                        reacquire_pending = True
+                elif not candidate_passes_raw:
+                    self.reacquire_streak = 0
 
-            if candidate_passes:
-                matched_idx = best_i
-                matched_sim = best_app
-                self.occluded_streak = 0
-                self.target_was_absent = False
-                self.reacquire_streak = 0
-                chosen = detections[best_i]
-                self.last_target_cx = chosen['cx']
-                self.last_target_cy = chosen['cy']
-                self.last_target_box = list(chosen['box'])
-                self.last_seen_time = now
-                overlaps_other = any(
-                    j != best_i and self._iou(chosen['box'], other['box']) > 0.15
-                    for j, other in enumerate(detections)
-                )
-                chosen_top_clipped = chosen['box'][1] <= 10
-                chosen_bottom_clipped = chosen['box'][3] >= (img_h - 12)
-                # Gently adapt appearance EMA ONLY when truly alone & continuously tracked & very confident
-                if (
-                    run_yolo
-                    and (not in_crowd_guard)
-                    and (not needs_reacquire)
-                    and len(detections) == 1
-                    and best_app >= 0.62
-                    and (not overlaps_other)
-                    and (not chosen_top_clipped)
-                ):
-                    self.target_feat = update_appearance_ema(
-                        self.target_feat, chosen['feat'], alpha=0.04, update_lower=(not chosen_bottom_clipped)
+                if candidate_passes_raw and (not reacquire_pending):
+                    matched_idx = best_i
+                    matched_sim = best_app
+                    self.occluded_streak = 0
+                    self.target_was_absent = False
+                    self.reacquire_streak = 0
+                    chosen = detections[best_i]
+                    self.last_target_cx = chosen['cx']
+                    self.last_target_cy = chosen['cy']
+                    self.last_target_box = list(chosen['box'])
+                    self.last_seen_time = now
+                    overlaps_other = any(
+                        j != best_i and self._iou(chosen['box'], other['box']) > 0.15
+                        for j, other in enumerate(detections)
                     )
-                if run_yolo and len(detections) >= 2:
-                    self._update_distractor_gallery(detections, matched_idx, matched_sim, img_h, now)
-            else:
-                # Require 2 consecutive YOLO frames when stranger/reacquire failed (or 3 for general blur)
-                if run_yolo:
+                    chosen_top_clipped = chosen['box'][1] <= 10
+                    chosen_bottom_clipped = chosen['box'][3] >= (img_h - 12)
+                    tot_anc = self._appearance_sim_to(self.anchor_feat, chosen, img_h) if self.anchor_feat is not None else best_app
+                    # Gently adapt appearance EMA ONLY when truly alone, anchored (>= 0.50), confident (>= 0.62)
+                    if (
+                        (not in_crowd_guard)
+                        and (not needs_reacquire)
+                        and len(detections) == 1
+                        and best_app >= 0.62
+                        and tot_anc >= 0.50
+                        and (not overlaps_other)
+                        and (not chosen_top_clipped)
+                    ):
+                        self.target_feat = update_appearance_ema(
+                            self.target_feat, chosen['feat'], alpha=0.04, update_lower=(not chosen_bottom_clipped)
+                        )
+                    if len(detections) >= 2 and matched_sim >= 0.62:
+                        self._update_distractor_gallery(detections, matched_idx, matched_sim, img_h, now)
+                elif reacquire_pending:
+                    # Frame #1 of valid re-acquisition: wait for frame #2 WITHOUT incrementing occluded_streak!
+                    matched_idx = None
+                    matched_sim = best_app
+                    occluded = False
+                else:
                     self.occluded_streak += 1
-                    if (rejected_as_stranger or reacquire_rejected) and self.occluded_streak >= 2:
-                        self._memorize_rejected_stranger(best_det, best_app, img_h, now)
-                req_streak = 2 if (rejected_as_stranger or needs_reacquire) else 3
-                occluded = (self.occluded_streak >= req_streak)
-                if occluded:
-                    self.last_crowd_mono = now
-                matched_sim = best_app
-        else:
-            self.occluded_streak = 0
-            self.reacquire_streak = 0
-            if self.locked and (not detections):
-                # Target has physically exited camera FOV -> require STRICT re-acquisition when anyone enters!
-                self.target_was_absent = True
+                    if self.occluded_streak >= 2:
+                        # Target lost behind stranger/crowd -> require strict re-acquisition when returning!
+                        self.target_was_absent = True
+                    req_streak = 2 if (rejected_as_stranger or ambiguous_rejected or needs_reacquire) else 3
+                    occluded = (self.occluded_streak >= req_streak)
+                    if occluded:
+                        self.last_crowd_mono = now
+                    matched_sim = best_app
+            else:
+                self.occluded_streak = 0
+                self.reacquire_streak = 0
+                if self.locked and (not detections):
+                    self.target_was_absent = True
+
+            self.last_matched_idx = matched_idx
+            self.last_matched_sim = matched_sim
+            self.last_occluded = occluded
+            self.last_in_crowd_guard = in_crowd_guard
 
         # ---- 2. Smart-scheduled MediaPipe Hands (TARGET-GATED when locked so strangers cannot cancel/hijack!) ----
         run_hands = (not self.locked) or (self.frame_idx % 3 == 0)
@@ -836,9 +860,10 @@ class RearCameraVisionNode(Node):
                         self._trigger_gesture(total_fingers, cx, cy, frame, now)
                         # Same-frame lock when unlocked (or locked target selected a new zone)
                         if self.pending_lock_point is not None:
-                            if not run_yolo:
-                                detections = self._run_yolo_people(frame)
+                            if (not run_yolo) or (not detections) or (detections[0]['feat'].get('emb') is None):
+                                detections = self._run_yolo_people(frame, use_deep=True)
                                 self.last_detections = detections
+                                self.last_yolo_mono = now
                             if detections:
                                 px, py = self.pending_lock_point
                                 if self._lock_person_at(px, py, detections, img_w, img_h, now):
@@ -850,6 +875,10 @@ class RearCameraVisionNode(Node):
                                     )
                                     matched_sim = 1.0
                                     occluded = False
+                                    self.last_matched_idx = matched_idx
+                                    self.last_matched_sim = matched_sim
+                                    self.last_occluded = occluded
+                                    force_publish = True
                         self.candidate_count = None
                         progress = 1.0
                 else:
@@ -867,43 +896,47 @@ class RearCameraVisionNode(Node):
         else:
             self.candidate_count = None
 
-        # ---- 3. Publish /camera_reid/target (with distractors bearings) for Block 2B fused_human_tracker.py ----
-        visible = matched_idx is not None
-        bearing_base, bearing_offset, coarse_dist = math.pi, 0.0, 0.0
-        if visible:
-            bearing_base, bearing_offset, coarse_dist = self._compute_bearing_and_dist(
-                detections[matched_idx]['box'], img_w, img_h
-            )
+        # ---- 3. Publish /camera_reid/target ONLY on fresh YOLO frames (or lock change) ----
+        if run_yolo or force_publish or self.last_payload is None:
+            visible = matched_idx is not None
+            bearing_base, bearing_offset, coarse_dist = math.pi, 0.0, 0.0
+            if visible and detections and matched_idx < len(detections):
+                bearing_base, bearing_offset, coarse_dist = self._compute_bearing_and_dist(
+                    detections[matched_idx]['box'], img_w, img_h
+                )
 
-        distractors_payload = []
-        if self.locked and detections:
-            for j, det in enumerate(detections):
-                if j == matched_idx:
-                    continue
-                d_bear, _d_off, d_dist = self._compute_bearing_and_dist(det['box'], img_w, img_h)
-                distractors_payload.append({
-                    'bearing_base_rad': round(d_bear, 4),
-                    'coarse_dist_m': round(d_dist, 3),
-                })
+            distractors_payload = []
+            if self.locked and detections:
+                for j, det in enumerate(detections):
+                    if j == matched_idx:
+                        continue
+                    d_bear, _d_off, d_dist = self._compute_bearing_and_dist(det['box'], img_w, img_h)
+                    distractors_payload.append({
+                        'bearing_base_rad': round(d_bear, 4),
+                        'coarse_dist_m': round(d_dist, 3),
+                    })
 
-        payload = {
-            'locked': self.locked,
-            'lock_seq': self.lock_seq,
-            'visible': visible,
-            'occluded': occluded,
-            'crowd_guard': bool(in_crowd_guard),
-            'bearing_base_rad': round(bearing_base, 4),
-            'bearing_offset_rear_rad': round(bearing_offset, 4),
-            'coarse_dist_m': round(coarse_dist, 3),
-            'appearance_sim': round(matched_sim, 3),
-            'num_people': len(detections),
-            'distractors': distractors_payload,
-            'last_cx_norm': round(self.last_target_cx, 4),
-            'timestamp': round(time.time(), 3),
-        }
-        out = String()
-        out.data = json.dumps(payload)
-        self.pub_target.publish(out)
+            payload = {
+                'locked': self.locked,
+                'lock_seq': self.lock_seq,
+                'visible': visible,
+                'occluded': occluded,
+                'crowd_guard': bool(in_crowd_guard),
+                'bearing_base_rad': round(bearing_base, 4),
+                'bearing_offset_rear_rad': round(bearing_offset, 4),
+                'coarse_dist_m': round(coarse_dist, 3),
+                'appearance_sim': round(matched_sim, 3),
+                'num_people': len(detections),
+                'distractors': distractors_payload,
+                'last_cx_norm': round(self.last_target_cx, 4),
+                'timestamp': round(time.time(), 3),
+            }
+            self.last_payload = payload
+            out = String()
+            out.data = json.dumps(payload)
+            self.pub_target.publish(out)
+        else:
+            payload = self.last_payload
 
         # ---- 4. Draw unified HUD only if GUI or debug_image subscriber is active ----
         need_draw = self.show_window or (self.pub_debug.get_subscription_count() > 0)
@@ -1044,8 +1077,8 @@ def main():
                         help='Min MobileNetV3 deep embedding cosine similarity required to re-acquire after absence (default: 0.55)')
     parser.add_argument('--crowd-cooldown-sec', type=float, default=5.0,
                         help='Keep strict Re-ID threshold for N seconds after seeing >=2 people (default: 5.0)')
-    parser.add_argument('--distractor-ttl-sec', type=float, default=180.0,
-                        help='Seconds to remember a nearby stranger appearance for negative Re-ID rejection (default: 180.0)')
+    parser.add_argument('--distractor-ttl-sec', type=float, default=25.0,
+                        help='Seconds to remember a nearby stranger appearance for negative Re-ID rejection (default: 25.0)')
     parser.add_argument('--distractor-margin', type=float, default=0.05,
                         help='Reject match when memorized stranger similarity exceeds target similarity by this margin (default: 0.05)')
     parser.add_argument('--conf', type=float, default=0.32)

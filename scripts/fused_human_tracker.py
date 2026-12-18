@@ -191,7 +191,13 @@ class FusedHumanTracker(Node):
         # Latest Camera Re-ID message
         self.cam_data = None
         self.cam_rx_mono = 0.0
+        self.cam_rx_robot_yaw = 0.0
+        self.last_cam_visible_mono = 0.0
+        self.last_occluded_mono = 0.0
         self.last_lock_seq = 0
+        self.max_coast_visible_sec = 1.0
+        self.max_blind_bridge_crowd_sec = 5.0
+        self.max_blind_bridge_solo_sec = 10.0
 
         # Kalman Filter & tracking state (primary TARGET + lightweight DISTRACTOR tracks)
         self.kf = ConstantVelocityKalmanFilter2D(process_noise_accel=1.4, meas_noise_std=0.045)
@@ -248,10 +254,13 @@ class FusedHumanTracker(Node):
             data = json.loads(msg.data)
             self.cam_data = data
             self.cam_rx_mono = time.monotonic()
+            self.cam_rx_robot_yaw = self.robot_yaw
             # If user explicitly unlocked camera target, clear KF unless lidar-only is allowed
             if not data.get('locked', False) and not self.allow_lidar_only:
                 self.kf.clear()
                 self.distractor_kfs = []
+                self.last_cam_visible_mono = 0.0
+                self.last_occluded_mono = 0.0
                 self.smoothed_human_speed = 0.0
                 self._fg_override_count = 0
                 self._relock_count = 0
@@ -264,6 +273,8 @@ class FusedHumanTracker(Node):
                     self.last_lock_seq = lseq
                     self.kf.clear()
                     self.distractor_kfs = []
+                    self.last_cam_visible_mono = 0.0
+                    self.last_occluded_mono = 0.0
                     self.smoothed_human_speed = 0.0
                     self._fg_override_count = 0
                     self._relock_cand = None
@@ -329,12 +340,13 @@ class FusedHumanTracker(Node):
             kept.append(dk)
         self.distractor_kfs = kept
 
-    def _update_distractors_from_camera(self, cam_distractors, cands, target_matched, now: float):
+    def _update_distractors_from_camera(self, cam_distractors, cands, target_matched, now: float, dyaw: float = 0.0):
         """Seed and update lightweight LiDAR KFs for camera-detected strangers/passersby."""
         if not cam_distractors or not cands:
             return
         tx, ty = self.kf.pos if self.kf.initialized else (None, None)
         used_cand_ids = set()
+        used_dk_ids = set()
         if target_matched is not None:
             used_cand_ids.add(id(target_matched))
 
@@ -342,7 +354,7 @@ class FusedHumanTracker(Node):
         distractor_gate = math.radians(15.0)
         for dr in cam_distractors:
             try:
-                d_bear = float(dr['bearing_base_rad'])
+                d_bear = normalize_angle(float(dr['bearing_base_rad']) - dyaw)
                 d_dist = float(dr.get('coarse_dist_m', 0.0))
             except Exception:
                 continue
@@ -364,6 +376,8 @@ class FusedHumanTracker(Node):
             best_cand = None
             best_score = 1e9
             for dk in self.distractor_kfs:
+                if dk['id'] in used_dk_ids:
+                    continue
                 px, py = dk['kf'].pos
                 for c in pool:
                     d_kf = math.hypot(c['xo'] - px, c['yo'] - py)
@@ -379,6 +393,7 @@ class FusedHumanTracker(Node):
                 best_dk['last_meas_mono'] = now
                 best_dk['last_cam_mono'] = now
                 used_cand_ids.add(id(best_cand))
+                used_dk_ids.add(best_dk['id'])
             else:
                 cand = min(
                     pool,
@@ -389,14 +404,16 @@ class FusedHumanTracker(Node):
                 if cand['range'] <= self.max_detect_range:
                     nkf = ConstantVelocityKalmanFilter2D(process_noise_accel=1.5, meas_noise_std=0.06)
                     nkf.reset(cand['xo'], cand['yo'])
+                    new_id = self._next_distractor_id
                     self.distractor_kfs.append({
-                        'id': self._next_distractor_id,
+                        'id': new_id,
                         'kf': nkf,
                         'last_meas_mono': now,
                         'last_cam_mono': now,
                     })
                     self._next_distractor_id += 1
                     used_cand_ids.add(id(cand))
+                    used_dk_ids.add(new_id)
 
         if len(self.distractor_kfs) > self.max_distractor_tracks:
             self.distractor_kfs.sort(key=lambda d: d['last_meas_mono'], reverse=True)
@@ -438,16 +455,20 @@ class FusedHumanTracker(Node):
         tx, ty = self.kf.pos
         active_dks = [dk for dk in self.distractor_kfs if (now - dk['last_meas_mono']) <= self.distractor_timeout_sec]
 
-        # Dynamically tighten target gate when a stranger is walking very close beside the target
+        # Dynamically tighten BOTH target and close distractor gates symmetrically + normalize cost
+        # with uniform dummy cost (1.05) so a distractor can NEVER steal the target's real legs!
         eff_target_gate = target_gate
         if active_dks:
             min_sep = min(math.hypot(dk['kf'].pos[0] - tx, dk['kf'].pos[1] - ty) for dk in active_dks)
             if min_sep < 1.30:
                 eff_target_gate = min(eff_target_gate, max(0.32, 0.48 * min_sep))
 
-        tracks = [('target', self.kf, eff_target_gate)] + [
-            ('distractor', dk, self.kf_assoc_gate) for dk in active_dks
-        ]
+        tracks = [('target', self.kf, eff_target_gate)]
+        for dk in active_dks:
+            sep_t = math.hypot(dk['kf'].pos[0] - tx, dk['kf'].pos[1] - ty)
+            dk_gate = min(self.kf_assoc_gate, max(0.32, 0.48 * sep_t)) if sep_t < 1.30 else self.kf_assoc_gate
+            tracks.append(('distractor', dk, dk_gate))
+
         m = len(tracks)
         n = len(cands)
         big_cost = 1e5
@@ -455,12 +476,14 @@ class FusedHumanTracker(Node):
 
         for ti, (kind, obj, gate) in enumerate(tracks):
             px, py = obj.pos if kind == 'target' else obj['kf'].pos
+            inv_gate = 1.0 / max(gate, 0.1)
             for ci, c in enumerate(cands):
                 d_pred = math.hypot(c['xo'] - px, c['yo'] - py)
                 if d_pred <= gate:
-                    cost[ti, ci] = max(0.0, d_pred - (0.12 if c['type'] == 'TWO_LEG' else 0.0))
-            # Dummy "unmatched" column for track ti so out-of-gate tracks stay unmatched cleanly
-            cost[ti, n + ti] = gate + 0.05
+                    adj = max(0.0, d_pred - (0.08 if c['type'] == 'TWO_LEG' else 0.0))
+                    cost[ti, ci] = adj * inv_gate
+            # Uniform normalized dummy cost (1.05) for every track -> strictly symmetric assignment!
+            cost[ti, n + ti] = 1.05
 
         assignments = self._solve_assignment(cost)
         matched_target = None
@@ -726,11 +749,13 @@ class FusedHumanTracker(Node):
         # Determine active fusion mode
         if cam_visible:
             self.mode = 'CAMERA_GUIDED'
+            self.last_cam_visible_mono = now
         elif cam_occluded or ((not cam_fresh) and cam_alive and last_cam_locked and last_cam_occluded):
             # Stranger/passerby is blocking the rear camera (whether 1 person hiding the
             # follower OR >=2 people in frame, including brief Wi-Fi stall while occluded) ->
             # NEVER track the blocker's legs with LiDAR! Require camera re-confirmation!
             self.mode = 'OCCLUDED_COAST'
+            self.last_occluded_mono = now
         elif (not cam_fresh) and cam_alive and last_cam_locked and self.kf.initialized:
             # Weak Wi-Fi camera lag (2.0..6.0s) while previously cleanly tracking ->
             # hold smoothly with 360-deg LiDAR instead of braking into IDLE_WAIT_LOCK!
@@ -746,6 +771,7 @@ class FusedHumanTracker(Node):
             # 1-2 frames with an unmatched person before occluded_streak hits 3 -> coast safely,
             # never update KF with an unverified person's legs!
             self.mode = 'OCCLUDED_COAST'
+            self.last_occluded_mono = now
         elif (not cam_fresh) and self.allow_lidar_only:
             self.mode = 'LIDAR_ONLY'
         elif (cam_locked or ((not cam_fresh) and cam_alive and last_cam_locked)) and (not self.kf.initialized):
@@ -754,6 +780,7 @@ class FusedHumanTracker(Node):
             # otherwise report LOST + 360-deg nearby footsteps for directed camera search!
             if cam_num_people > 0:
                 self.mode = 'OCCLUDED_WAIT_RECONFIRM'
+                self.last_occluded_mono = now
                 self._reset_nearby_leg()
             else:
                 self.mode = 'LOST'
@@ -766,6 +793,24 @@ class FusedHumanTracker(Node):
             self._reset_nearby_leg()
             self._publish_output(0.0, math.pi, 0.0, False, msg.header.stamp)
             return
+
+        # Context-aware total blind-bridge timeout (prevents infinite LiDAR lock on strangers/objects
+        # when crowded/post-occlusion [5.0s], while preserving clean solo 90-deg turns [10.0s]!)
+        if self.mode in ('LIDAR_CORNER_BRIDGE', 'LIDAR_CLOSE_FOLLOW') and self.last_cam_visible_mono > 0.0:
+            blind_dur = now - self.last_cam_visible_mono
+            recently_crowded = bool(self.distractor_kfs) or crowd_present or ((now - self.last_occluded_mono) <= 6.0)
+            max_blind = self.max_blind_bridge_crowd_sec if recently_crowded else self.max_blind_bridge_solo_sec
+            if blind_dur > max_blind:
+                self.kf.clear()
+                self.mode = 'LOST'
+                self._update_nearby_footstep(msg, now, active_search_allowed=True)
+                self.smoothed_human_speed = 0.0
+                self._publish_output(0.0, math.pi, 0.0, False, msg.header.stamp)
+                return
+
+        # Ego-motion yaw delta since last /camera_reid/target arrival -> compensates stale camera bearing
+        # during robot turns (eliminates 35-80 deg CAM_LIDAR_DIFF & false COAST at 1-2 Hz camera rate!)
+        cam_dyaw = normalize_angle(self.robot_yaw - self.cam_rx_robot_yaw) if cam_fresh else 0.0
 
         # Extract LiDAR candidates (use full 360-deg when bridging with tight KF gate so legs
         # stepping past the robot's side/front during a turn are never silently dropped!)
@@ -784,10 +829,11 @@ class FusedHumanTracker(Node):
             self.kf.predict(dt, damp_vel=damp, max_vel=0.85)
 
         matched = None
+        kf_was_reset = False
 
         # ---------------- Mode 1: CAMERA_GUIDED ----------------
         if self.mode == 'CAMERA_GUIDED':
-            cam_bearing = float(self.cam_data['bearing_base_rad'])
+            cam_bearing = normalize_angle(float(self.cam_data['bearing_base_rad']) - cam_dyaw)
             cam_dist = float(self.cam_data.get('coarse_dist_m', 0.0))
 
             # Tighten camera cone when another person is in frame to stop adjacent legs from entering cone
@@ -807,7 +853,7 @@ class FusedHumanTracker(Node):
                     claimed_by_stranger = False
                     for dr in cam_distractors:
                         try:
-                            d_bear = float(dr['bearing_base_rad'])
+                            d_bear = normalize_angle(float(dr['bearing_base_rad']) - cam_dyaw)
                         except Exception:
                             continue
                         if abs(normalize_angle(d_bear - cam_bearing)) >= math.radians(7.0):
@@ -850,6 +896,7 @@ class FusedHumanTracker(Node):
                                     if self._fg_override_count >= 3:
                                         matched = fg_best
                                         self.kf.reset(fg_best['xo'], fg_best['yo'])
+                                        kf_was_reset = True
                                         self._fg_override_count = 0
                                         self._relock_cand = None
                                         self._relock_count = 0
@@ -891,6 +938,7 @@ class FusedHumanTracker(Node):
                             if self._relock_count >= 3:
                                 matched = fg
                                 self.kf.reset(fg['xo'], fg['yo'])
+                                kf_was_reset = True
                                 self._relock_cand = None
                                 self._relock_count = 0
                 else:
@@ -906,7 +954,7 @@ class FusedHumanTracker(Node):
 
             # Update lightweight distractor KFs from remaining LiDAR legs matching camera distractors
             if cam_distractors:
-                self._update_distractors_from_camera(cam_distractors, cands, matched, now)
+                self._update_distractors_from_camera(cam_distractors, cands, matched, now, dyaw=cam_dyaw)
 
         # ---------------- Mode 2: OCCLUDED_COAST ----------------
         elif self.mode == 'OCCLUDED_COAST':
@@ -914,7 +962,7 @@ class FusedHumanTracker(Node):
             # while still tracking the blocking stranger's legs into distractor_kfs!
             matched = None
             if cam_distractors:
-                self._update_distractors_from_camera(cam_distractors, cands, None, now)
+                self._update_distractors_from_camera(cam_distractors, cands, None, now, dyaw=cam_dyaw)
 
         # ---------------- Mode 3: LIDAR_CORNER_BRIDGE / LIDAR_CLOSE_FOLLOW ----------------
         elif self.mode in ('LIDAR_CORNER_BRIDGE', 'LIDAR_CLOSE_FOLLOW'):
@@ -951,11 +999,11 @@ class FusedHumanTracker(Node):
                 if init_cands:
                     matched = min(init_cands, key=lambda c: c['range'] - (0.3 if c['type'] == 'TWO_LEG' else 0.0))
 
-        # Update KF if we have a valid measurement
+        # Update KF if we have a valid measurement (skip redundant update if just reset!)
         if matched is not None:
             if not self.kf.initialized:
                 self.kf.reset(matched['xo'], matched['yo'])
-            else:
+            elif not kf_was_reset:
                 self.kf.update(matched['xo'], matched['yo'])
             self.last_meas_mono = now
             self.last_match_type = matched['type']
@@ -970,7 +1018,7 @@ class FusedHumanTracker(Node):
                 self.mode = 'OCCLUDED_WAIT_RECONFIRM'
             self._update_nearby_footstep(
                 msg, now,
-                active_search_allowed=(self.mode not in ('OCCLUDED_WAIT_RECONFIRM', 'OCCLUDED_COAST', 'WAITING_LOCK')),
+                active_search_allowed=(self.mode not in ('OCCLUDED_WAIT_RECONFIRM', 'OCCLUDED_COAST', 'WAITING_LOCK', 'CAMERA_GUIDED')),
             )
             self.smoothed_human_speed = 0.0
             self._publish_output(0.0, math.pi, 0.0, False, msg.header.stamp)
@@ -990,16 +1038,15 @@ class FusedHumanTracker(Node):
                 self.mode = 'LOST'
             self._update_nearby_footstep(
                 msg, now,
-                active_search_allowed=(self.mode not in ('OCCLUDED_WAIT_RECONFIRM', 'OCCLUDED_COAST', 'WAITING_LOCK')),
+                active_search_allowed=(self.mode not in ('OCCLUDED_WAIT_RECONFIRM', 'OCCLUDED_COAST', 'WAITING_LOCK', 'CAMERA_GUIDED')),
             )
             self.smoothed_human_speed = 0.0
             self._publish_output(0.0, math.pi, 0.0, False, msg.header.stamp)
             return
 
-        # Active visible track -> also reflect current tracked footsteps cleanly
+        # Active track -> compute relative distance, angle, and smooth human walking speed in odom frame
         self._reset_nearby_leg()
 
-        # Compute relative distance, angle, and smooth human walking speed in odom frame
         hx_o, hy_o = self.kf.pos
         hvx_o, hvy_o = self.kf.vel
         hx_b, hy_b = self._odom_to_base(hx_o, hy_o)
@@ -1014,7 +1061,17 @@ class FusedHumanTracker(Node):
         # Responsive yet smooth low-pass filter so adaptive speed follows human pace changes quickly
         self.smoothed_human_speed = 0.60 * self.smoothed_human_speed + 0.40 * raw_speed
 
-        self._publish_output(dist, rel_angle, self.smoothed_human_speed, True, msg.header.stamp)
+        # Clean visibility contract:
+        #   - OCCLUDED_COAST immediately reports visible=False (stops supervisor from resuming/aligning!)
+        #   - Non-occluded COAST reports visible=True for at most max_coast_visible_sec (1.0s),
+        #     while keeping the KF alive up to corner_timeout_sec (3.0s) for smooth re-attachment!
+        pub_visible = True
+        if self.mode == 'OCCLUDED_COAST':
+            pub_visible = False
+        elif self.last_match_type == 'COAST' and age > self.max_coast_visible_sec:
+            pub_visible = False
+
+        self._publish_output(dist, rel_angle, self.smoothed_human_speed, pub_visible, msg.header.stamp, meas_age_s=age)
         self._publish_marker(hx_o, hy_o, hvx_o, hvy_o, msg.header.stamp)
 
         if now - self._last_log_mono >= 1.0:
@@ -1025,7 +1082,7 @@ class FusedHumanTracker(Node):
                 f'v_r={self.robot_vx:.2f}m/s | match={self.last_match_type} | sim={cam_sim:.2f}'
             )
 
-    def _publish_output(self, dist: float, rel_angle: float, human_v: float, visible: bool, stamp):
+    def _publish_output(self, dist: float, rel_angle: float, human_v: float, visible: bool, stamp, meas_age_s: float = 0.0):
         arr = Float32MultiArray()
         arr.data = [
             float(dist),
@@ -1044,6 +1101,7 @@ class FusedHumanTracker(Node):
             'human_v_mps': round(human_v, 3),
             'robot_v_mps': round(self.robot_vx, 3),
             'match_type': self.last_match_type,
+            'meas_age_s': round(meas_age_s, 3),
             'active_distractors': len(self.distractor_kfs),
             'nearby_leg_found': bool(self.nearby_leg_found),
             'nearby_leg_dist_m': round(self.nearby_leg_dist, 3) if self.nearby_leg_found else 0.0,

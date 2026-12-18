@@ -41,7 +41,7 @@ from geometry_msgs.msg import Twist
 from nav2_msgs.msg import SpeedLimit
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
-from std_msgs.msg import Float32MultiArray, String
+from std_msgs.msg import Bool, Float32MultiArray, String
 from tf2_ros import Buffer, TransformListener
 
 try:
@@ -112,10 +112,13 @@ class AdaptiveSpeedSupervisor(Node):
         self.human_v = 0.0
         self.robot_v = 0.0
         self.robot_wz = 0.0
+        self.has_odom = False
         self.is_visible = False
         self.last_human_rx_mono = 0.0
 
         self.tracker_mode = 'WAITING_LOCK'
+        self.match_type = 'NONE'
+        self.active_distractors = 0
         self.nearby_leg_found = False
         self.nearby_leg_dist = 0.0
         self.nearby_leg_angle = math.pi
@@ -133,6 +136,8 @@ class AdaptiveSpeedSupervisor(Node):
         # FSM state
         self.fsm_state = 'IDLE_WAIT_LOCK'
         self.waiting_for_resume = False
+        self.require_cam_resume = False
+        self.goal_active = False
         self.lost_since_mono = None
         self.aligning_camera = False
         self.last_align_done_mono = 0.0
@@ -203,6 +208,7 @@ class AdaptiveSpeedSupervisor(Node):
         # Publishers (ALIGN_CAMERA rotates cleanly via high-priority /cmd_vel_align -> cmd_vel_mux)
         self.pub_speed_limit = self.create_publisher(SpeedLimit, '/speed_limit', 10)
         self.pub_cmd_vel = self.create_publisher(Twist, '/cmd_vel_align', 10)
+        self.pub_hold_nav = self.create_publisher(Bool, '/cmd_vel_mux/hold_nav', 10)
         self.pub_status = self.create_publisher(String, '/adaptive_guiding/status', 10)
         self.pub_audio = self.create_publisher(AudioNoteVector, '/cmd_audio', 10) if HAS_CREATE_AUDIO else None
 
@@ -250,25 +256,29 @@ class AdaptiveSpeedSupervisor(Node):
     def _on_goto_zone(self, msg: String):
         cmd = msg.data.strip().lower()
         if cmd == 'cancel':
+            self.goal_active = False
             self.audio_armed = False
             self._reset_far_alert()
             self._reset_search_state(clear_exhausted=True)
             self._stop_align_rotation()
             self.get_logger().info('[ALERT] Da nhan lenh cancel -> tam tat coi canh bao & dung xoay camera cho den chuyen di moi.')
         elif cmd:
+            self.goal_active = True
             self.audio_armed = True
             self._reset_search_state(clear_exhausted=True)
 
     def _on_zone_event(self, msg: String):
         ev = msg.data.strip().lower()
-        if ev.startswith('goal_arrived:'):
-            # Arrived at destination -> disarm far-away horn & search spin until next zone!
+        if ev.startswith(('goal_arrived:', 'goal_canceled:', 'goal_failed:')):
+            # Arrived/canceled/failed -> disarm far-away horn, release nav hold & search spin until next zone!
+            self.goal_active = False
             self.audio_armed = False
             self._reset_far_alert()
             self._reset_search_state(clear_exhausted=True)
             self._stop_align_rotation()
-            self.get_logger().info(f'[ZONE] Da den dich ({ev}) -> tam nghi coi & quet tim nguoi cho toi lenh moi.')
+            self.get_logger().info(f'[ZONE] Ket thuc chuyen di ({ev}) -> tam nghi coi & quet tim nguoi cho toi lenh moi.')
         elif ev.startswith('goal_accepted:'):
+            self.goal_active = True
             self.audio_armed = True
             self._reset_search_state(clear_exhausted=True)
 
@@ -278,7 +288,7 @@ class AdaptiveSpeedSupervisor(Node):
         self.dist = float(msg.data[0])
         self.rel_angle = float(msg.data[1])
         self.human_v = max(0.0, float(msg.data[2]))
-        if abs(float(msg.data[3])) > 1e-4:
+        if (not self.has_odom) and abs(float(msg.data[3])) > 1e-4:
             self.robot_v = abs(float(msg.data[3]))
         self.is_visible = float(msg.data[4]) > 0.5
         self.last_human_rx_mono = time.monotonic()
@@ -287,6 +297,8 @@ class AdaptiveSpeedSupervisor(Node):
         try:
             d = json.loads(msg.data)
             self.tracker_mode = str(d.get('mode', self.tracker_mode))
+            self.match_type = str(d.get('match_type', 'NONE'))
+            self.active_distractors = int(d.get('active_distractors', 0))
             self.nearby_leg_found = bool(d.get('nearby_leg_found', False))
             self.nearby_leg_dist = float(d.get('nearby_leg_dist_m', 0.0))
             self.nearby_leg_angle = float(d.get('nearby_leg_angle_rad', math.pi))
@@ -296,6 +308,7 @@ class AdaptiveSpeedSupervisor(Node):
             pass
 
     def _on_odom(self, msg: Odometry):
+        self.has_odom = True
         self.robot_v = abs(float(msg.twist.twist.linear.x))
         self.robot_wz = abs(float(msg.twist.twist.angular.z))
 
@@ -354,6 +367,7 @@ class AdaptiveSpeedSupervisor(Node):
     def _stop_align_rotation(self):
         if self.aligning_camera:
             self.aligning_camera = False
+            self.last_align_done_mono = time.monotonic()
             self.pub_cmd_vel.publish(Twist())
 
     def _reset_search_state(self, clear_exhausted: bool = False):
@@ -510,7 +524,8 @@ class AdaptiveSpeedSupervisor(Node):
                 return
 
         wait_elapsed = now - self.far_wait_since_mono
-        if wait_elapsed >= self.far_alert_sec:
+        eff_alert_sec = max(self.far_alert_sec, 8.0) if self.fsm_state == 'WAIT_RECONFIRM' else self.far_alert_sec
+        if wait_elapsed >= eff_alert_sec:
             if (now - self.last_alert_mono) >= self.alert_repeat_sec:
                 self.last_alert_mono = now
                 self._play_far_warning_beep(wait_elapsed, visible)
@@ -520,7 +535,9 @@ class AdaptiveSpeedSupervisor(Node):
         dt = max(0.02, min(0.3, now - self.last_step_mono))
         self.last_step_mono = now
 
-        tracker_fresh = (self.last_human_rx_mono > 0.0) and ((now - self.last_human_rx_mono) <= 1.2)
+        human_fresh = (self.last_human_rx_mono > 0.0) and ((now - self.last_human_rx_mono) <= 1.2)
+        status_fresh = (self.last_tracker_status_mono > 0.0) and ((now - self.last_tracker_status_mono) <= 1.2)
+        tracker_fresh = human_fresh and status_fresh
         visible = tracker_fresh and self.is_visible
         rear_err = normalize_angle(self.rel_angle - math.pi)
         rear_err_deg = abs(math.degrees(rear_err))
@@ -530,6 +547,7 @@ class AdaptiveSpeedSupervisor(Node):
         # 1. Handle unlocked / no tracker state
         if (not tracker_fresh) or self.tracker_mode == 'WAITING_LOCK':
             self.waiting_for_resume = False
+            self.require_cam_resume = False
             self.lost_since_mono = None
             self._stop_align_rotation()
             self._reset_search_state(clear_exhausted=True)
@@ -544,7 +562,7 @@ class AdaptiveSpeedSupervisor(Node):
             self._emit_telemetry(now, visible=False)
             return
 
-        # 2. Front pedestrian / sudden obstacle safety yield
+        # 2. Front pedestrian / sudden obstacle safety yield (UNTOUCHED HIGHEST SAFETY PRIORITY)
         if self.front_obs_dist < self.front_stop_dist:
             self._stop_align_rotation()
             self._reset_search_state()
@@ -554,8 +572,22 @@ class AdaptiveSpeedSupervisor(Node):
             self._emit_telemetry(now, visible=visible)
             return
 
-        # 3. Hysteresis LOST / RESUME protection with 0.6s debounce
-        if (not visible) or (self.dist > self.lost_dist):
+        # 3. Occlusion / Stranger Blocking Guard (checked BEFORE waiting_for_resume so OCCLUDED_COAST
+        #    can NEVER exit waiting_for_resume or trigger ALIGN_CAMERA!)
+        if self.tracker_mode in ('OCCLUDED_COAST', 'OCCLUDED_WAIT_RECONFIRM'):
+            self._stop_align_rotation()
+            self._reset_search_state()
+            if self.tracker_mode == 'OCCLUDED_WAIT_RECONFIRM':
+                self.waiting_for_resume = True
+                self.require_cam_resume = True
+            self.fsm_state = 'WAIT_RECONFIRM'
+            self.last_cmd_v = self.controller.brake_to_zero(dt)
+            self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
+            self._emit_telemetry(now, visible=False)
+            return
+
+        # 4. Hysteresis LOST / RESUME protection with 0.6s debounce
+        if (not visible) or (self.dist <= 0.05) or (self.dist > self.lost_dist):
             if self.lost_since_mono is None:
                 self.lost_since_mono = now
             if (now - self.lost_since_mono) >= 0.6:
@@ -564,15 +596,19 @@ class AdaptiveSpeedSupervisor(Node):
             self.lost_since_mono = None
 
         if self.waiting_for_resume:
-            # Require the person to be BOTH within resume_dist AND cleanly centered inside the rear
-            # camera frame (|rear_err| <= align_stop_deg) before resuming guiding!
+            # Require real (non-COAST) measurement within resume_dist & centered in frame.
+            # If waiting after OCCLUDED_WAIT_RECONFIRM, also require Camera Re-ID confirmation (CAMERA_GUIDED).
             centered_in_frame = (
                 (not self.enable_camera_align)
                 or (not self.audio_armed)
                 or (rear_err_deg <= self.align_stop_deg)
             )
-            if visible and self.dist <= self.resume_dist and centered_in_frame:
+            source_ok = (self.match_type != 'COAST') and (
+                (not self.require_cam_resume) or (self.tracker_mode == 'CAMERA_GUIDED')
+            )
+            if visible and source_ok and 0.15 < self.dist <= self.resume_dist and centered_in_frame:
                 self.waiting_for_resume = False
+                self.require_cam_resume = False
                 if self.aligning_camera:
                     self.last_align_done_mono = now
                 self._stop_align_rotation()
@@ -586,13 +622,13 @@ class AdaptiveSpeedSupervisor(Node):
                 can_rotate_now = self.aligning_camera or (
                     self.robot_v < 0.06 and (now - self.last_align_done_mono) >= self.align_cooldown_sec
                 )
-                # Case A: Tracker sees the person (e.g. just re-entered camera edge or seen by LiDAR) ->
-                #         smoothly center them squarely inside the rear camera frame (ALIGN_CAMERA)!
+                # Case A: Tracker sees the person -> smoothly center them inside the rear camera frame!
                 if (
                     self.enable_camera_align
                     and self.audio_armed
                     and can_rotate_now
                     and visible
+                    and self.match_type != 'COAST'
                     and (
                         rear_err_deg > self.align_start_deg
                         or (self.aligning_camera and rear_err_deg > self.align_stop_deg)
@@ -603,9 +639,7 @@ class AdaptiveSpeedSupervisor(Node):
                     self.aligning_camera = True
                     self.fsm_state = 'ALIGN_CAMERA'
                     self._publish_align_rotation(rear_err)
-                # Case B: Camera lost the person (not visible), NOT blocked by stranger, AND LiDAR
-                #         still detects footsteps nearby -> rotate camera directly toward footsteps!
-                #         If NO footsteps are nearby, NEVER spin blindly in circles!
+                # Case B: Lost person with nearby LiDAR footsteps -> rotate camera toward footsteps
                 elif (
                     self.enable_camera_align
                     and self.enable_lost_search
@@ -620,30 +654,25 @@ class AdaptiveSpeedSupervisor(Node):
                     if visible:
                         self._reset_search_state(clear_exhausted=True)
                     self._stop_align_rotation()
-                    self.fsm_state = (
-                        'WAIT_RECONFIRM'
-                        if self.tracker_mode == 'OCCLUDED_WAIT_RECONFIRM'
-                        else 'WAIT_HUMAN_LOST'
-                    )
+                    self.fsm_state = 'WAIT_RECONFIRM' if self.require_cam_resume else 'WAIT_HUMAN_LOST'
                 self._emit_telemetry(now, visible=visible)
                 return
 
-        # 4. Occlusion / Stranger Blocking Guard (HIGH PRIORITY — checked BEFORE CLOSE_PULL_AWAY!):
-        #    When a stranger/passerby crosses or stands directly in front of the follower,
-        #    STOP & WAIT to re-confirm the real follower instead of driving away to the goal!
-        if self.tracker_mode in ('OCCLUDED_COAST', 'OCCLUDED_WAIT_RECONFIRM'):
+        # 4B. Hard Safety Guard during the 0.6s LOST debounce window:
+        #     NEVER fall through into CLOSE_PULL_AWAY or GUIDING with visible=False or dist=0.0!
+        if (not visible) or (self.dist <= 0.05) or (self.dist > self.lost_dist):
             self._stop_align_rotation()
-            self.fsm_state = 'WAIT_RECONFIRM'
             self.last_cmd_v = self.controller.brake_to_zero(dt)
             self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
+            self.fsm_state = 'WAIT_HUMAN_LOST'
             self._emit_telemetry(now, visible=False)
             return
 
         # 5. CLOSE-RANGE PULL-AWAY:
         #    When the REAL follower walks TOO CLOSE (< close_pull_dist, e.g. 1.15m),
-        #    SPEED UP crisply toward max_speed (0.29 m/s, within Create 3 0.306 m/s wheel headroom
-        #    so steering never saturates/wobbles) to pull away back into ideal camera range (d* = 1.5m)!
-        if visible and self.dist < self.close_pull_dist:
+        #    SPEED UP crisply toward max_speed — ONLY on real (non-COAST) measurements
+        #    with no active distractors nearby (preserves solo LIDAR_CLOSE_FOLLOW!).
+        if visible and self.dist < self.close_pull_dist and self.match_type != 'COAST' and self.active_distractors == 0:
             self._stop_align_rotation()
             self.fsm_state = 'CLOSE_PULL_AWAY'
             closeness = max(0.0, self.target_dist - self.dist)
@@ -685,6 +714,15 @@ class AdaptiveSpeedSupervisor(Node):
 
     def _emit_telemetry(self, now: float, visible: bool):
         self._update_far_wait_alert(now, visible)
+        # Safely suppress Nav2 in-place rotation via cmd_vel_mux while holding at WAIT_* with an active goal
+        # (does NOT spam /cmd_vel so manual teleop/E-stop always retain full priority!)
+        hold_nav = (
+            self.goal_active
+            and (not self.aligning_camera)
+            and (self.last_cmd_v <= 0.01)
+            and (self.fsm_state in ('WAIT_RECONFIRM', 'WAIT_HUMAN_LOST', 'WAIT_HUMAN_STOPPED', 'FRONT_YIELD', 'IDLE_WAIT_LOCK'))
+        )
+        self.pub_hold_nav.publish(Bool(data=bool(hold_nav)))
         t_rel = now - self.start_mono
         dist_err = self.dist - self.target_dist if visible else 0.0
 
@@ -732,6 +770,10 @@ class AdaptiveSpeedSupervisor(Node):
 
     def destroy_node(self):
         self._stop_align_rotation()
+        try:
+            self.pub_hold_nav.publish(Bool(data=False))
+        except Exception:
+            pass
         self.restore_nav2_default_speed()
         if self.csv_file is not None:
             self.csv_file.flush()
