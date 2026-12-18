@@ -3,13 +3,13 @@ frame_id: map
 zones:
   phong_lab:
     id: 1
-    name: Phong Lab (goc duoi-trai)
-    x: -14.0
-    y: 0.43
-    yaw: 0.0
+    name: Phong Lab (gan cua ra vao)
+    x: -10.0
+    y: 1.73
+    yaw: 3.14
     pixel:
-    - 118
-    - 438
+    - 198
+    - 412
   sanh_giua:
     id: 2
     name: Sanh Giua (khu trung tam)

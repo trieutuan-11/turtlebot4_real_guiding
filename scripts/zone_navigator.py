@@ -26,11 +26,18 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.time import Time
 
+from builtin_interfaces.msg import Duration as RosDuration
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
+
+try:
+    from irobot_create_msgs.msg import AudioNote, AudioNoteVector
+    HAS_CREATE_AUDIO = True
+except ImportError:
+    HAS_CREATE_AUDIO = False
 
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -64,6 +71,8 @@ class ZoneNavigator(Node):
 
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         self.marker_pub = self.create_publisher(MarkerArray, '/lab_zones/markers', 10)
+        self.event_pub = self.create_publisher(String, '/zone_navigator/event', 10)
+        self.audio_pub = self.create_publisher(AudioNoteVector, '/cmd_audio', 10) if HAS_CREATE_AUDIO else None
         self.cmd_sub = self.create_subscription(String, '/goto_zone', self._on_topic_cmd, 10)
 
         self.tf_buffer = Buffer()
@@ -194,6 +203,26 @@ class ZoneNavigator(Node):
         send_future = self.nav_client.send_goal_async(goal_msg, feedback_callback=self._on_feedback)
         send_future.add_done_callback(lambda fut: self._on_goal_response(fut, key, info))
 
+    def _play_audio_notes(self, note_specs):
+        """Play a sequence of (frequency_hz, duration_sec) notes on Create 3 /cmd_audio."""
+        if not HAS_CREATE_AUDIO or self.audio_pub is None:
+            return
+        msg = AudioNoteVector()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.append = False
+        notes = []
+        for freq, dur_s in note_specs:
+            sec = int(dur_s)
+            nsec = int(round((dur_s - sec) * 1e9))
+            notes.append(AudioNote(frequency=int(freq), max_runtime=RosDuration(sec=sec, nanosec=nsec)))
+        msg.notes = notes
+        self.audio_pub.publish(msg)
+
+    def _emit_zone_event(self, event_text: str):
+        m = String()
+        m.data = event_text
+        self.event_pub.publish(m)
+
     def _on_goal_response(self, future, key, info):
         goal_handle = future.result()
         if not goal_handle or not goal_handle.accepted:
@@ -202,6 +231,9 @@ class ZoneNavigator(Node):
             return
         self._goal_handle = goal_handle
         print(f"[OK] Nav2 da nhan muc tieu '{info.get('name')}'. Robot dang di chuyen...", flush=True)
+        # Crisp 2-note rising confirmation chime (C6 -> E6)
+        self._play_audio_notes([(1047, 0.12), (1319, 0.16)])
+        self._emit_zone_event(f'goal_accepted:{key}')
         res_future = goal_handle.get_result_async()
         res_future.add_done_callback(lambda fut: self._on_result(fut, key, info))
 
@@ -217,10 +249,15 @@ class ZoneNavigator(Node):
         # GoalStatus: 4=SUCCEEDED, 5=CANCELED, 6=ABORTED
         if status == 4:
             print(f"[DONE] Robot da den khu vuc: {info.get('name')} ({key})!", flush=True)
+            # Clear 3-note arrival fanfare (C6 -> E6 -> G6)
+            self._play_audio_notes([(1047, 0.15), (1319, 0.15), (1568, 0.34)])
+            self._emit_zone_event(f'goal_arrived:{key}')
         elif status == 5:
             print(f"[CANCEL] Da huy hanh trinh den '{key}'.", flush=True)
+            self._emit_zone_event(f'goal_canceled:{key}')
         else:
             print(f"[FAIL] Khong the den '{key}' (status={status}).", flush=True)
+            self._emit_zone_event(f'goal_failed:{key}')
         if self._active_zone == key:
             self._active_zone = None
             self._goal_handle = None

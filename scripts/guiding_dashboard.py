@@ -157,6 +157,7 @@ FSM_COLORS = {
     'GUIDING': ('#16a34a', '#ffffff'),
     'CLOSE_PULL_AWAY': ('#d97706', '#ffffff'),
     'ALIGN_CAMERA': ('#0284c7', '#ffffff'),
+    'SEARCH_HUMAN': ('#0ea5e9', '#ffffff'),
     'WAIT_HUMAN_STOPPED': ('#ca8a04', '#ffffff'),
     'WAIT_RECONFIRM': ('#ea580c', '#ffffff'),
     'WAIT_HUMAN_LOST': ('#dc2626', '#ffffff'),
