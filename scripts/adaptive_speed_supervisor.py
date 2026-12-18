@@ -641,12 +641,13 @@ class AdaptiveSpeedSupervisor(Node):
 
         # 5. CLOSE-RANGE PULL-AWAY:
         #    When the REAL follower walks TOO CLOSE (< close_pull_dist, e.g. 1.15m),
-        #    SPEED UP crisply toward max_speed (0.42 m/s) to pull away back into ideal camera range (d* = 1.5m)!
+        #    SPEED UP crisply toward max_speed (0.29 m/s, within Create 3 0.306 m/s wheel headroom
+        #    so steering never saturates/wobbles) to pull away back into ideal camera range (d* = 1.5m)!
         if visible and self.dist < self.close_pull_dist:
             self._stop_align_rotation()
             self.fsm_state = 'CLOSE_PULL_AWAY'
             closeness = max(0.0, self.target_dist - self.dist)
-            v_desired = min(self.max_speed, max(self.human_v + 0.12, 0.28) + 0.45 * closeness)
+            v_desired = min(self.max_speed, max(self.human_v + 0.10, 0.25) + 0.40 * closeness)
             self.last_cmd_v = self.controller.apply_slew_limit(v_desired, dt)
             self._publish_nav2_speed(self.last_cmd_v, unlimited=False)
             self._emit_telemetry(now, visible=visible)
@@ -751,10 +752,10 @@ def main():
                         help='Distance threshold d_lost to halt and wait (default: 3.2)')
     parser.add_argument('--resume-dist', type=float, default=2.4,
                         help='Hysteresis distance d_resume to resume guiding (default: 2.4)')
-    parser.add_argument('--max-speed', type=float, default=0.42,
-                        help='Max safe TurtleBot 4 guiding speed in m/s (default: 0.42; set Create 3 safety_override=full for >0.306 m/s)')
-    parser.add_argument('--max-accel', type=float, default=0.65,
-                        help='Max acceleration m/s^2 (default: 0.65)')
+    parser.add_argument('--max-speed', type=float, default=0.29,
+                        help='Max safe TurtleBot 4 guiding speed in m/s (default: 0.29 to keep steering headroom below Create 3 0.306 m/s cap)')
+    parser.add_argument('--max-accel', type=float, default=0.55,
+                        help='Max acceleration m/s^2 (default: 0.55)')
     parser.add_argument('--max-decel', type=float, default=0.70,
                         help='Max braking deceleration m/s^2 (default: 0.70)')
     parser.add_argument('--kp-dist', type=float, default=0.28,
