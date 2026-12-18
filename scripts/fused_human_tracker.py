@@ -162,6 +162,7 @@ class FusedHumanTracker(Node):
         self.kf_assoc_gate = float(args.assoc_gate)
         self.occluded_coast_sec = float(args.occluded_coast_sec)
         self.corner_timeout_sec = float(args.corner_timeout_sec)
+        self.nearby_leg_max_dist = float(args.nearby_leg_dist)
         self.allow_lidar_only = bool(args.allow_lidar_only)
 
         # Robot odom state
@@ -192,10 +193,19 @@ class FusedHumanTracker(Node):
         self.mode = 'WAITING'
         self.last_match_type = 'NONE'
         self._last_log_mono = 0.0
-        # Outlier-resistant re-lock & foreground-override buffers
+        # Outlier-resistant re-lock, foreground-override & nearby-footstep buffers
         self._relock_cand = None
         self._relock_count = 0
         self._fg_override_count = 0
+        self.last_known_human_odom = None
+        self.last_known_human_mono = 0.0
+        self._nearby_leg_streak = 0
+        self._last_nearby_leg = None
+        self._last_nearby_leg_mono = 0.0
+        self.nearby_leg_found = False
+        self.nearby_leg_dist = 0.0
+        self.nearby_leg_angle = math.pi
+        self.nearby_leg_type = 'NONE'
 
         qos_sensor = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -234,6 +244,8 @@ class FusedHumanTracker(Node):
                 self.smoothed_human_speed = 0.0
                 self._fg_override_count = 0
                 self._relock_count = 0
+                self.last_known_human_odom = None
+                self._reset_nearby_leg()
                 self.mode = 'WAITING_LOCK'
             elif data.get('locked', False):
                 lseq = int(data.get('lock_seq', 0))
@@ -244,6 +256,8 @@ class FusedHumanTracker(Node):
                     self._fg_override_count = 0
                     self._relock_cand = None
                     self._relock_count = 0
+                    self.last_known_human_odom = None
+                    self._reset_nearby_leg()
                     self.get_logger().info(f'[LOCK #{lseq}] Chot khoa moi -> reset KF de bat lai chan gan nhat!')
         except Exception:
             pass
@@ -276,11 +290,83 @@ class FusedHumanTracker(Node):
         s = math.sin(self.robot_yaw)
         return dx * c + dy * s, -dx * s + dy * c
 
-    def _extract_candidates(self, msg: LaserScan, allow_side_sector: bool = False):
+    def _reset_nearby_leg(self):
+        self._nearby_leg_streak = 0
+        self._last_nearby_leg = None
+        self._last_nearby_leg_mono = 0.0
+        self.nearby_leg_found = False
+        self.nearby_leg_dist = 0.0
+        self.nearby_leg_angle = math.pi
+        self.nearby_leg_type = 'NONE'
+
+    def _update_nearby_footstep(self, msg: LaserScan, now: float, active_search_allowed: bool):
+        """
+        Detect whether a human footstep/leg cluster (360-deg LiDAR) is still nearby around the
+        robot when the camera loses sight of the locked person.
+        Used by Block 3 so the robot ONLY rotates the rear camera to search when footsteps are
+        actually detected nearby (instead of blindly spinning in an empty corridor).
+        """
+        if not active_search_allowed:
+            self._reset_nearby_leg()
+            return
+
+        cands_360 = self._extract_candidates(msg, sector='all', max_range_override=self.nearby_leg_max_dist)
+        has_recent_pos = (
+            self.last_known_human_odom is not None
+            and (now - self.last_known_human_mono) <= 20.0
+        )
+
+        best = None
+        best_score = 1e9
+        for c in cands_360:
+            xo, yo = self._base_to_odom(c['xb'], c['yb'])
+            c['xo'], c['yo'] = xo, yo
+            r = c['range']
+            if has_recent_pos:
+                d_last = math.hypot(xo - self.last_known_human_odom[0], yo - self.last_known_human_odom[1])
+                ok = (
+                    (c['type'] == 'TWO_LEG' and r <= self.nearby_leg_max_dist and d_last <= 2.5)
+                    or (c['type'] == 'TWO_LEG' and r <= 1.8)
+                    or (c['type'] == 'SINGLE_BODY' and r <= 1.5 and d_last <= 1.2)
+                )
+                if not ok:
+                    continue
+                score = 0.6 * d_last + 0.4 * r - (0.35 if c['type'] == 'TWO_LEG' else 0.0)
+            else:
+                if c['type'] != 'TWO_LEG' or r > min(1.8, self.nearby_leg_max_dist):
+                    continue
+                score = r
+            if score < best_score:
+                best_score = score
+                best = c
+
+        if best is not None:
+            self._nearby_leg_streak = min(10, self._nearby_leg_streak + 1)
+            self._last_nearby_leg = best
+            self._last_nearby_leg_mono = now
+            if self._nearby_leg_streak >= 2:
+                self.nearby_leg_found = True
+                self.nearby_leg_dist = best['range']
+                self.nearby_leg_angle = best['angle']
+                self.nearby_leg_type = best['type']
+        else:
+            # Brief 0.6s hold against single-scan ray dropout while turning, then clear cleanly
+            if self._last_nearby_leg is not None and (now - self._last_nearby_leg_mono) <= 0.6 and self.nearby_leg_found:
+                xb, yb = self._odom_to_base(self._last_nearby_leg['xo'], self._last_nearby_leg['yo'])
+                self.nearby_leg_dist = math.hypot(xb, yb)
+                self.nearby_leg_angle = math.atan2(yb, xb)
+            else:
+                self._reset_nearby_leg()
+
+    def _extract_candidates(self, msg: LaserScan, allow_side_sector: bool = False,
+                            sector: str = None, max_range_override: float = None):
         """Extract TWO_LEG and SINGLE_BODY human candidates in base_link frame."""
+        if sector is None:
+            sector = 'side' if allow_side_sector else 'rear'
+        max_r = self.max_detect_range if max_range_override is None else float(max_range_override)
         points = []
         angle = msg.angle_min
-        max_cluster_range = max(self.max_detect_range + 1.5, 6.0)
+        max_cluster_range = max(max_r + 1.5, 6.0)
 
         for r in msg.ranges:
             if math.isfinite(r) and msg.range_min <= r <= min(msg.range_max, max_cluster_range):
@@ -323,9 +409,16 @@ class FusedHumanTracker(Node):
                 raw_clusters[0] = raw_clusters[-1] + raw_clusters[0]
                 raw_clusters.pop()
 
-        # 2. Filter sector & size (reject walls > 0.65m and tiny noise < 3 rays)
-        max_x_base = 0.35 if allow_side_sector else -0.15
-        max_abs_y = 2.60 if allow_side_sector else 2.20
+        # 2. Filter sector & size (reject walls > 0.78m and tiny noise < 2 rays)
+        if sector == 'all':
+            max_x_base = max_r
+            max_abs_y = max_r
+        elif sector == 'side':
+            max_x_base = 0.85
+            max_abs_y = 2.60
+        else:
+            max_x_base = -0.15
+            max_abs_y = 2.20
         sector_clusters = []
 
         for cl in raw_clusters:
@@ -337,7 +430,7 @@ class FusedHumanTracker(Node):
             cx = sum(xs) / n
             cy = sum(ys) / n
             r_center = math.hypot(cx, cy)
-            if r_center < self.min_detect_range or r_center > self.max_detect_range:
+            if r_center < self.min_detect_range or r_center > max_r:
                 continue
             if cx > max_x_base or abs(cy) > max_abs_y:
                 continue
@@ -449,14 +542,29 @@ class FusedHumanTracker(Node):
             self.mode = 'OCCLUDED_COAST'
         elif (not cam_fresh) and self.allow_lidar_only:
             self.mode = 'LIDAR_ONLY'
+        elif (cam_locked or ((not cam_fresh) and cam_alive and last_cam_locked)) and (not self.kf.initialized):
+            # Target is locked and KF was cleared after timeout ->
+            # never drop to WAITING_LOCK; if a stranger is in frame wait for re-confirm,
+            # otherwise report LOST + 360-deg nearby footsteps for directed camera search!
+            if cam_num_people > 0:
+                self.mode = 'OCCLUDED_WAIT_RECONFIRM'
+                self._reset_nearby_leg()
+            else:
+                self.mode = 'LOST'
+                self._update_nearby_footstep(msg, now, active_search_allowed=True)
+            self.smoothed_human_speed = 0.0
+            self._publish_output(0.0, math.pi, 0.0, False, msg.header.stamp)
+            return
         else:
             self.mode = 'WAITING_LOCK'
+            self._reset_nearby_leg()
             self._publish_output(0.0, math.pi, 0.0, False, msg.header.stamp)
             return
 
-        # Extract LiDAR candidates (expand to side sector during corner/close bridging)
-        allow_side = self.mode in ('LIDAR_CORNER_BRIDGE', 'LIDAR_CLOSE_FOLLOW')
-        cands = self._extract_candidates(msg, allow_side_sector=allow_side)
+        # Extract LiDAR candidates (use full 360-deg when bridging with tight KF gate so legs
+        # stepping past the robot's side/front during a turn are never silently dropped!)
+        cand_sector = 'all' if (self.mode in ('LIDAR_CORNER_BRIDGE', 'LIDAR_CLOSE_FOLLOW') and self.kf.initialized) else 'rear'
+        cands = self._extract_candidates(msg, sector=cand_sector)
         for c in cands:
             c['xo'], c['yo'] = self._base_to_odom(c['xb'], c['yb'])
 
@@ -608,6 +716,8 @@ class FusedHumanTracker(Node):
                 self.kf.update(matched['xo'], matched['yo'])
             self.last_meas_mono = now
             self.last_match_type = matched['type']
+            self.last_known_human_odom = self.kf.pos
+            self.last_known_human_mono = now
         else:
             self.last_match_type = 'COAST'
 
@@ -615,6 +725,10 @@ class FusedHumanTracker(Node):
         if not self.kf.initialized or self.last_meas_mono is None:
             if self.mode == 'OCCLUDED_COAST':
                 self.mode = 'OCCLUDED_WAIT_RECONFIRM'
+            self._update_nearby_footstep(
+                msg, now,
+                active_search_allowed=(self.mode not in ('OCCLUDED_WAIT_RECONFIRM', 'OCCLUDED_COAST', 'WAITING_LOCK')),
+            )
             self.smoothed_human_speed = 0.0
             self._publish_output(0.0, math.pi, 0.0, False, msg.header.stamp)
             return
@@ -627,10 +741,20 @@ class FusedHumanTracker(Node):
                 self.kf.clear()
                 self.mode = 'OCCLUDED_WAIT_RECONFIRM'
             elif self.mode != 'CAMERA_GUIDED':
+                # Clear stale KF so camera re-acquisition re-locks immediately on scan #1,
+                # while last_known_human_odom stays preserved for nearby-footstep search!
+                self.kf.clear()
                 self.mode = 'LOST'
+            self._update_nearby_footstep(
+                msg, now,
+                active_search_allowed=(self.mode not in ('OCCLUDED_WAIT_RECONFIRM', 'OCCLUDED_COAST', 'WAITING_LOCK')),
+            )
             self.smoothed_human_speed = 0.0
             self._publish_output(0.0, math.pi, 0.0, False, msg.header.stamp)
             return
+
+        # Active visible track -> also reflect current tracked footsteps cleanly
+        self._reset_nearby_leg()
 
         # Compute relative distance, angle, and smooth human walking speed in odom frame
         hx_o, hy_o = self.kf.pos
@@ -677,6 +801,10 @@ class FusedHumanTracker(Node):
             'human_v_mps': round(human_v, 3),
             'robot_v_mps': round(self.robot_vx, 3),
             'match_type': self.last_match_type,
+            'nearby_leg_found': bool(self.nearby_leg_found),
+            'nearby_leg_dist_m': round(self.nearby_leg_dist, 3) if self.nearby_leg_found else 0.0,
+            'nearby_leg_angle_rad': round(self.nearby_leg_angle, 4) if self.nearby_leg_found else round(math.pi, 4),
+            'nearby_leg_type': self.nearby_leg_type if self.nearby_leg_found else 'NONE',
         }
         smsg = String()
         smsg.data = json.dumps(st)
@@ -731,6 +859,8 @@ def main():
                         help='Max seconds to coast during passerby occlusion before requiring re-confirmation (default: 1.2)')
     parser.add_argument('--corner-timeout-sec', type=float, default=3.0,
                         help='Max seconds to bridge tracking with 360-deg LiDAR when out of camera FoV')
+    parser.add_argument('--nearby-leg-dist', type=float, default=2.5,
+                        help='Max LiDAR radius (m) to report nearby footsteps for camera search when lost (default: 2.5)')
     parser.add_argument('--allow-lidar-only', action='store_true',
                         help='Allow pure LiDAR tracking when Block 2A camera_person_reid is not running')
     args, ros_args = parser.parse_known_args()

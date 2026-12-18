@@ -96,6 +96,7 @@ class AdaptiveSpeedSupervisor(Node):
         self.enable_lost_search = not bool(args.no_lost_search)
         self.search_yaw_speed = float(args.search_yaw_speed)
         self.search_max_sec = float(args.search_max_sec)
+        self.search_nearby_dist = float(args.search_nearby_dist)
         self.enable_audio_alert = (not bool(args.no_audio_alert)) and HAS_CREATE_AUDIO
         self.far_alert_dist = float(args.far_alert_dist)
         self.far_alert_sec = float(args.far_alert_sec)
@@ -115,6 +116,11 @@ class AdaptiveSpeedSupervisor(Node):
         self.last_human_rx_mono = 0.0
 
         self.tracker_mode = 'WAITING_LOCK'
+        self.nearby_leg_found = False
+        self.nearby_leg_dist = 0.0
+        self.nearby_leg_angle = math.pi
+        self.nearby_leg_type = 'NONE'
+        self.last_tracker_status_mono = 0.0
         self.front_obs_dist = 10.0
         self.min_surround_dist = 10.0
 
@@ -133,7 +139,10 @@ class AdaptiveSpeedSupervisor(Node):
         self.align_cooldown_sec = 2.5
         self.last_known_rear_err = 0.0
         self.search_start_mono = None
-        self.search_dir = 1.0
+        self.search_aimed_since_mono = None
+        self.search_exhausted = False
+        self.search_exhausted_angle = None
+        self.search_exhausted_mono = 0.0
         self.audio_armed = True
         self.far_wait_since_mono = None
         self.far_wait_ref_dist = None
@@ -243,11 +252,12 @@ class AdaptiveSpeedSupervisor(Node):
         if cmd == 'cancel':
             self.audio_armed = False
             self._reset_far_alert()
-            self._reset_search_state()
+            self._reset_search_state(clear_exhausted=True)
             self._stop_align_rotation()
             self.get_logger().info('[ALERT] Da nhan lenh cancel -> tam tat coi canh bao & dung xoay camera cho den chuyen di moi.')
         elif cmd:
             self.audio_armed = True
+            self._reset_search_state(clear_exhausted=True)
 
     def _on_zone_event(self, msg: String):
         ev = msg.data.strip().lower()
@@ -255,11 +265,12 @@ class AdaptiveSpeedSupervisor(Node):
             # Arrived at destination -> disarm far-away horn & search spin until next zone!
             self.audio_armed = False
             self._reset_far_alert()
-            self._reset_search_state()
+            self._reset_search_state(clear_exhausted=True)
             self._stop_align_rotation()
             self.get_logger().info(f'[ZONE] Da den dich ({ev}) -> tam nghi coi & quet tim nguoi cho toi lenh moi.')
         elif ev.startswith('goal_accepted:'):
             self.audio_armed = True
+            self._reset_search_state(clear_exhausted=True)
 
     def _on_human_state(self, msg: Float32MultiArray):
         if len(msg.data) < 5:
@@ -276,6 +287,11 @@ class AdaptiveSpeedSupervisor(Node):
         try:
             d = json.loads(msg.data)
             self.tracker_mode = str(d.get('mode', self.tracker_mode))
+            self.nearby_leg_found = bool(d.get('nearby_leg_found', False))
+            self.nearby_leg_dist = float(d.get('nearby_leg_dist_m', 0.0))
+            self.nearby_leg_angle = float(d.get('nearby_leg_angle_rad', math.pi))
+            self.nearby_leg_type = str(d.get('nearby_leg_type', 'NONE'))
+            self.last_tracker_status_mono = time.monotonic()
         except Exception:
             pass
 
@@ -340,35 +356,95 @@ class AdaptiveSpeedSupervisor(Node):
             self.aligning_camera = False
             self.pub_cmd_vel.publish(Twist())
 
-    def _reset_search_state(self):
+    def _reset_search_state(self, clear_exhausted: bool = False):
         self.search_start_mono = None
+        self.search_aimed_since_mono = None
+        if clear_exhausted:
+            self.search_exhausted = False
+            self.search_exhausted_angle = None
+            self.search_exhausted_mono = 0.0
 
-    def _publish_search_rotation(self, now: float) -> bool:
+    def _publish_footstep_search_rotation(self, now: float) -> bool:
         """
-        Gently sweep robot in place when the person is completely lost (not visible)
-        so the rear camera can re-acquire them:
-          - Phase 1 (0..6.0s, ~110 deg): rotate toward the side where the person was last seen.
-          - Phase 2 (6.0..18.0s, ~220 deg): reverse direction to cover the full 360-deg circle.
-          - Phase 3 (> search_max_sec): stop sweeping safely so robot never spins forever.
-        Returns True while actively sweeping, False if finished or blocked by close obstacle.
+        Footstep-guided rear-camera search when the camera loses sight of the locked person:
+          - ONLY activates when LiDAR detects nearby footsteps (nearby_leg_found == True
+            and distance <= search_nearby_dist). If no footsteps are nearby, NEVER spin!
+          - Rotates directly by the shortest arc toward the detected footsteps' bearing.
+          - Once aimed (<= 14 deg), pauses rotation for up to 1.8s so Camera Re-ID gets a
+            crisp frame. If the locked person is still not confirmed (e.g. chair/stranger),
+            marks search_exhausted=True and stops calmly instead of spinning in circles!
+        Returns True while actively turning/holding toward footsteps, False otherwise.
         """
+        nearby_fresh = (
+            self.nearby_leg_found
+            and self.last_tracker_status_mono > 0.0
+            and (now - self.last_tracker_status_mono) <= 1.0
+            and self.nearby_leg_dist <= self.search_nearby_dist
+        )
+        if not nearby_fresh:
+            self._stop_align_rotation()
+            self._reset_search_state(clear_exhausted=False)
+            return False
+
+        # If we already aimed at these footsteps and camera confirmed nobody matched, stay still
+        # unless footsteps clearly shifted to a new direction (> 30 deg) after >= 4.0s!
+        if self.search_exhausted:
+            moved_enough = (
+                self.search_exhausted_angle is not None
+                and (now - self.search_exhausted_mono) >= 4.0
+                and abs(normalize_angle(self.nearby_leg_angle - self.search_exhausted_angle)) >= math.radians(30.0)
+            )
+            if not moved_enough:
+                self._stop_align_rotation()
+                return False
+            self.search_exhausted = False
+
+        foot_rear_err = normalize_angle(self.nearby_leg_angle - math.pi)
+        foot_err_deg = abs(math.degrees(foot_rear_err))
+
         if self.search_start_mono is None:
             self.search_start_mono = now
-            self.search_dir = 1.0 if self.last_known_rear_err >= 0.0 else -1.0
+            self.search_aimed_since_mono = None
             self.get_logger().info(
-                f'[SEARCH] Mat dau nguoi -> bat dau xoay camera tim nguoi (huong={"trai/CCW" if self.search_dir > 0 else "phai/CW"})...'
+                f'[SEARCH] Mat cam nhung phat hien dau chan {self.nearby_leg_type} gan '
+                f'({self.nearby_leg_dist:.2f}m, lech {foot_err_deg:.0f} deg) -> xoay cam huong ve dau chan!'
             )
 
         elapsed = now - self.search_start_mono
         if elapsed > self.search_max_sec:
+            self.search_exhausted = True
+            self.search_exhausted_angle = self.nearby_leg_angle
+            self.search_exhausted_mono = now
             self._stop_align_rotation()
+            self._reset_search_state(clear_exhausted=False)
+            self.get_logger().info('[SEARCH] Het thoi gian tim theo dau chan -> dung yen doi nguoi.')
             return False
 
+        aim_tol_deg = max(self.align_stop_deg, 14.0)
+        if foot_err_deg <= aim_tol_deg:
+            # Camera is pointed straight at the footsteps -> hold still for crisp Re-ID
+            if self.search_aimed_since_mono is None:
+                self.search_aimed_since_mono = now
+            elif (now - self.search_aimed_since_mono) >= 1.8:
+                self.search_exhausted = True
+                self.search_exhausted_angle = self.nearby_leg_angle
+                self.search_exhausted_mono = now
+                self._stop_align_rotation()
+                self._reset_search_state(clear_exhausted=False)
+                self.get_logger().info(
+                    '[SEARCH] Da huong cam vao dau chan 1.8s nhung khong thay dung nguoi -> dung yen doi!'
+                )
+                return False
+            self.aligning_camera = True
+            self.pub_cmd_vel.publish(Twist())
+            return True
+
+        self.search_aimed_since_mono = None
         tw = Twist()
         if self.min_surround_dist >= 0.28:
-            # Sweep 110 deg toward last-seen side (~6s at 0.32 rad/s), then reverse to complete 360 deg
-            phase1_sec = min(6.0, self.search_max_sec * 0.35)
-            wz = (self.search_dir if elapsed <= phase1_sec else -self.search_dir) * self.search_yaw_speed
+            wz = max(-self.search_yaw_speed, min(self.search_yaw_speed, 0.9 * foot_rear_err))
+            if abs(wz) < 0.14:
+                wz = math.copysign(0.14, foot_rear_err)
             tw.angular.z = float(wz)
         self.aligning_camera = True
         self.pub_cmd_vel.publish(tw)
@@ -453,8 +529,10 @@ class AdaptiveSpeedSupervisor(Node):
 
         # 1. Handle unlocked / no tracker state
         if (not tracker_fresh) or self.tracker_mode == 'WAITING_LOCK':
+            self.waiting_for_resume = False
+            self.lost_since_mono = None
             self._stop_align_rotation()
-            self._reset_search_state()
+            self._reset_search_state(clear_exhausted=True)
             if self.free_when_unlocked:
                 self.fsm_state = 'FREE_NAV2'
                 self.last_cmd_v = self.max_speed
@@ -498,7 +576,7 @@ class AdaptiveSpeedSupervisor(Node):
                 if self.aligning_camera:
                     self.last_align_done_mono = now
                 self._stop_align_rotation()
-                self._reset_search_state()
+                self._reset_search_state(clear_exhausted=True)
                 self.get_logger().info(
                     f'[FSM] Da tim thay & can giua nguoi trong khung hinh ({self.dist:.2f}m, {rear_err_deg:.0f} deg) -> Tiep tuc dan duong!'
                 )
@@ -521,23 +599,26 @@ class AdaptiveSpeedSupervisor(Node):
                         or (self.dist <= self.resume_dist and rear_err_deg > self.align_stop_deg)
                     )
                 ):
-                    self._reset_search_state()
+                    self._reset_search_state(clear_exhausted=True)
                     self.aligning_camera = True
                     self.fsm_state = 'ALIGN_CAMERA'
                     self._publish_align_rotation(rear_err)
-                # Case B: Person completely lost (not visible) & NOT blocked by a stranger ->
-                #         gently sweep rear camera around to find & frame the person (SEARCH_HUMAN)!
+                # Case B: Camera lost the person (not visible), NOT blocked by stranger, AND LiDAR
+                #         still detects footsteps nearby -> rotate camera directly toward footsteps!
+                #         If NO footsteps are nearby, NEVER spin blindly in circles!
                 elif (
                     self.enable_camera_align
                     and self.enable_lost_search
                     and self.audio_armed
                     and can_rotate_now
                     and (not visible)
-                    and self.tracker_mode != 'OCCLUDED_WAIT_RECONFIRM'
-                    and self._publish_search_rotation(now)
+                    and self.tracker_mode not in ('OCCLUDED_WAIT_RECONFIRM', 'OCCLUDED_COAST', 'CAMERA_GUIDED')
+                    and self._publish_footstep_search_rotation(now)
                 ):
                     self.fsm_state = 'SEARCH_HUMAN'
                 else:
+                    if visible:
+                        self._reset_search_state(clear_exhausted=True)
                     self._stop_align_rotation()
                     self.fsm_state = (
                         'WAIT_RECONFIRM'
@@ -691,11 +772,13 @@ def main():
     parser.add_argument('--align-max-yaw', type=float, default=0.40,
                         help='Max angular speed (rad/s) for rear-camera alignment (default: 0.40)')
     parser.add_argument('--no-lost-search', action='store_true',
-                        help='Disable active 360-deg rear-camera search rotation when person is lost')
-    parser.add_argument('--search-yaw-speed', type=float, default=0.32,
-                        help='Gentle angular speed (rad/s) when sweeping camera to find lost person (default: 0.32)')
-    parser.add_argument('--search-max-sec', type=float, default=18.0,
-                        help='Max seconds for 360-deg lost-person camera search before resting (default: 18.0)')
+                        help='Disable footstep-guided rear-camera search rotation when person is lost')
+    parser.add_argument('--search-yaw-speed', type=float, default=0.35,
+                        help='Gentle angular speed (rad/s) when turning camera toward nearby footsteps (default: 0.35)')
+    parser.add_argument('--search-max-sec', type=float, default=9.0,
+                        help='Max seconds for footstep-guided camera search before resting (default: 9.0)')
+    parser.add_argument('--search-nearby-dist', type=float, default=2.5,
+                        help='Max LiDAR footstep distance (m) to allow camera search when lost (default: 2.5)')
     parser.add_argument('--far-alert-dist', type=float, default=2.2,
                         help='Distance (m) beyond which waiting robot sounds horn if person does not approach (default: 2.2)')
     parser.add_argument('--far-alert-sec', type=float, default=3.0,
