@@ -32,6 +32,13 @@ import sys
 import time
 import yaml
 
+# Prevent CPU thread oversubscription & OpenMP busy-spinning alongside Nav2/RViz2/AMCL
+os.environ.setdefault('OMP_NUM_THREADS', '2')
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '2')
+os.environ.setdefault('MKL_NUM_THREADS', '2')
+os.environ.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
+os.environ.setdefault('GOMP_SPINCOUNT', '0')
+
 import cv2
 import mediapipe as mp
 import numpy as np
@@ -56,6 +63,7 @@ from camera_person_reid import (
     normalize_angle,
     resolve_yolo_path,
     extract_appearance_feature,
+    extract_deep_embeddings_batch,
     compare_appearance,
     compare_appearance_detailed,
     update_appearance_ema,
@@ -88,6 +96,7 @@ class RearCameraVisionNode(Node):
         self.yolo_imgsz = int(args.imgsz)
         self.mirror = bool(args.mirror)
         self.show_window = not bool(args.no_gui)
+        self.cpu_threads = int(getattr(args, 'cpu_threads', 2))
 
         # 1. MediaPipe Hands (model_complexity=0 -> ~2x faster on CPU!)
         self.mp_hands = mp.solutions.hands
@@ -100,10 +109,28 @@ class RearCameraVisionNode(Node):
             min_tracking_confidence=float(args.min_track_conf),
         )
 
-        # 2. YOLOv8n Person detector
+        # 2. YOLOv8n Person detector (+ warmup before capping threads because Ultralytics resets torch threads on 1st predict!)
         model_path = resolve_yolo_path(args.model)
         self.get_logger().info(f'Dang tai YOLOv8 ({model_path}) + MediaPipe Hands (light)...')
         self.model = YOLO(model_path)
+        try:
+            self.model.predict(
+                np.zeros((250, 250, 3), dtype=np.uint8),
+                classes=[0], conf=self.conf_threshold, imgsz=self.yolo_imgsz, verbose=False
+            )
+        except Exception:
+            pass
+        if self.cpu_threads > 0:
+            try:
+                cv2.setNumThreads(self.cpu_threads)
+            except Exception:
+                pass
+            try:
+                import torch
+                torch.set_num_threads(self.cpu_threads)
+                torch.set_num_interop_threads(1)
+            except Exception:
+                pass
         self.get_logger().info('Unified Rear-Camera Vision san sang!')
 
         # Gesture debounce state
@@ -135,11 +162,17 @@ class RearCameraVisionNode(Node):
         self.distractor_margin = float(args.distractor_margin)
         self.distractor_gallery = []
         self.ignored_hand_until = 0.0
+        self.reacquire_gesture_guard_until = 0.0
         self.pending_lock_point = None
         self.pending_lock_center = False
+        self.pending_lock_until = 0.0
+        # Bidirectional LiDAR -> Camera spatial prior from /fused_tracker/status
+        self.lidar_status = None
+        self.lidar_rx_mono = 0.0
         self.active_zone_name = ''
         self.last_detections = []
         self.last_yolo_mono = 0.0
+        self.last_hands_mono = 0.0
         self.yolo_min_period_sec = 0.16
         self.last_matched_idx = None
         self.last_matched_sim = 0.0
@@ -149,11 +182,12 @@ class RearCameraVisionNode(Node):
 
         # Frame & FPS tracking
         self.latest_frame = None
+        self.latest_raw_msg = None
         self.latest_stamp = None
         self.last_frame_rx_mono = 0.0
         self.last_debug_pub_mono = 0.0
         self.frame_idx = 0
-        self.last_display_size = (640, 480)
+        self.last_display_size = (500, 500)
         self.fps = 0.0
         self._fps_t0 = time.monotonic()
         self._fps_n = 0
@@ -165,6 +199,8 @@ class RearCameraVisionNode(Node):
         self.pub_debug = self.create_publisher(Image, '/rear_camera/debug_image', 2)
         # Remote control commands from Dashboard GUI (lock, unlock, mirror, cancel, lock_pt:x,y)
         self.sub_cmd = self.create_subscription(String, '/rear_camera/cmd', self._on_remote_cmd, 10)
+        # Bidirectional LiDAR -> Camera footstep prior (Target KF + Distractor KFs + rear leg clusters)
+        self.sub_lidar = self.create_subscription(String, '/fused_tracker/status', self._on_lidar_status, 10)
 
         # Video source (single subscription OR laptop webcam)
         self.cap = None
@@ -194,7 +230,7 @@ class RearCameraVisionNode(Node):
                     Image, args.camera_topic, self._on_ros_image, cam_qos
                 )
                 self.get_logger().info(f'Dang nghe 1 luong camera duy nhat: {args.camera_topic}')
-            self.timer = self.create_timer(1.0 / 25.0, self._on_ros_timer)
+            self.timer = self.create_timer(1.0 / 35.0, self._on_ros_timer)
 
         self.win_name = 'TurtleBot4 Rear Camera (Gesture + Re-ID)'
         if self.show_window:
@@ -235,12 +271,14 @@ class RearCameraVisionNode(Node):
             w, h = self.last_display_size
             if w > 0 and h > 0:
                 self.pending_lock_point = (x / float(w), y / float(h))
+                self.pending_lock_until = time.monotonic() + 2.0
 
     def _on_remote_cmd(self, msg: String):
         cmd = msg.data.strip()
         low = cmd.lower()
         if low == 'lock':
             self.pending_lock_center = True
+            self.pending_lock_until = time.monotonic() + 2.0
         elif low == 'unlock':
             self._clear_lock_state()
             self.get_logger().info('[RE-ID] Da mo khoa muc tieu (UNLOCKED via GUI).')
@@ -252,27 +290,83 @@ class RearCameraVisionNode(Node):
             try:
                 xs, ys = cmd.split(':', 1)[1].split(',', 1)
                 self.pending_lock_point = (max(0.0, min(1.0, float(xs))), max(0.0, min(1.0, float(ys))))
+                self.pending_lock_until = time.monotonic() + 2.0
             except Exception:
                 pass
 
-    def _on_ros_image(self, msg: Image):
+    def _on_lidar_status(self, msg: String):
         try:
-            self.latest_frame = image_msg_to_bgr(msg)
-            self.latest_stamp = msg.header.stamp
-            self.last_frame_rx_mono = time.monotonic()
-        except Exception as exc:
-            self.get_logger().warn(f'Loi decode anh: {exc}', throttle_duration_sec=5.0)
+            data = json.loads(msg.data)
+            if isinstance(data, dict):
+                self.lidar_status = data
+                self.lidar_rx_mono = time.monotonic()
+        except Exception:
+            pass
+
+    def _enrich_detections_with_lidar(self, detections, img_w: int, img_h: int, now: float):
+        """Fuse live LiDAR footstep priors (Target KF, Distractor KFs, rear leg clusters) onto YOLO boxes."""
+        lidar_fresh = (self.lidar_status is not None) and ((now - self.lidar_rx_mono) <= 1.2)
+        st = self.lidar_status if lidar_fresh else {}
+        seq_ok = lidar_fresh and self.locked and (int(st.get('lock_seq', 0)) == self.lock_seq)
+
+        has_tp = seq_ok and bool(st.get('has_target_prior', False))
+        tp_active = seq_ok and bool(st.get('target_kf_active', False))
+        tp_bear = float(st.get('target_bearing_rad', math.pi))
+        tp_age = float(st.get('target_prior_age_s', 99.0))
+        d_tracks = st.get('distractor_tracks', []) if seq_ok else []
+        r_clusters = st.get('rear_leg_clusters', []) if lidar_fresh else []
+
+        for det in detections:
+            det_bear, _det_off, det_cdist = self._compute_bearing_and_dist(det['box'], img_w, img_h)
+            det['bearing_base_rad'] = det_bear
+            det['coarse_dist_m'] = det_cdist
+
+            # Closest rear LiDAR leg cluster within +/-12 deg of this person's camera bearing
+            best_c = None
+            best_c_score = 1e9
+            for rc in r_clusters:
+                try:
+                    ang_deg = abs(math.degrees(normalize_angle(det_bear - float(rc['bearing_rad']))))
+                    if ang_deg <= 12.0:
+                        sc = ang_deg - (3.0 if rc.get('type') == 'TWO_LEG' else 0.0)
+                        if sc < best_c_score:
+                            best_c_score = sc
+                            best_c = rc
+                except Exception:
+                    continue
+            det['lidar_dist_m'] = float(best_c['dist_m']) if best_c is not None else 0.0
+            det['lidar_leg_type'] = str(best_c.get('type', 'NONE')) if best_c is not None else 'NONE'
+
+            t_diff = abs(math.degrees(normalize_angle(det_bear - tp_bear))) if (has_tp and tp_age <= 4.5) else 999.0
+            d_diff = 999.0
+            for dt_item in d_tracks:
+                try:
+                    if float(dt_item.get('age_s', 99.0)) > 3.5:
+                        continue
+                    ang_d = abs(math.degrees(normalize_angle(det_bear - float(dt_item['bearing_rad']))))
+                    if ang_d < d_diff:
+                        d_diff = ang_d
+                except Exception:
+                    continue
+
+            det['lidar_target_diff_deg'] = t_diff
+            det['lidar_distractor_diff_deg'] = d_diff
+            det['lidar_is_distractor'] = (d_diff <= 12.0) and ((not has_tp) or (d_diff + 5.0 < t_diff))
+            det['lidar_is_target'] = tp_active and (tp_age <= 2.2) and (t_diff <= 13.0) and (not det['lidar_is_distractor'])
+
+        return lidar_fresh, has_tp, tp_active, tp_age
+
+    def _on_ros_image(self, msg: Image):
+        # Defer decoding to _on_ros_timer so overwritten frames waste zero CPU
+        self.latest_raw_msg = ('raw', msg)
+        self.latest_stamp = msg.header.stamp
+        self.last_frame_rx_mono = time.monotonic()
 
     def _on_ros_compressed_image(self, msg: CompressedImage):
-        try:
-            buf = np.frombuffer(msg.data, dtype=np.uint8)
-            frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-            if frame is not None:
-                self.latest_frame = frame
-                self.latest_stamp = msg.header.stamp
-                self.last_frame_rx_mono = time.monotonic()
-        except Exception as exc:
-            self.get_logger().warn(f'Loi decode anh JPEG: {exc}', throttle_duration_sec=5.0)
+        # Defer JPEG decode to _on_ros_timer so overwritten frames waste zero CPU
+        self.latest_raw_msg = ('compressed', msg)
+        self.latest_stamp = msg.header.stamp
+        self.last_frame_rx_mono = time.monotonic()
 
     def _on_webcam_timer(self):
         ok, frame = self.cap.read()
@@ -280,43 +374,71 @@ class RearCameraVisionNode(Node):
             self.process_frame(frame)
 
     def _on_ros_timer(self):
-        if self.latest_frame is None:
-            if self.show_window:
-                # Only show waiting screen before first frame or if camera truly drops > 2.5s
-                if self.last_frame_rx_mono == 0.0 or (time.monotonic() - self.last_frame_rx_mono) > 2.5:
-                    blank = np.zeros((500, 500, 3), dtype=np.uint8)
-                    cv2.putText(blank, f'Dang cho anh tu {getattr(self, "active_cam_topic", self.args.camera_topic)} ...',
-                                (18, 250), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 255), 2)
-                    cv2.imshow(self.win_name, blank)
-                if (cv2.waitKey(1) & 0xFF) == ord('q'):
-                    rclpy.shutdown()
+        raw_item = self.latest_raw_msg
+        if raw_item is not None:
+            self.latest_raw_msg = None
+            kind, msg = raw_item
+            try:
+                if kind == 'compressed':
+                    buf = np.frombuffer(msg.data, dtype=np.uint8)
+                    frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+                else:
+                    frame = image_msg_to_bgr(msg)
+            except Exception as exc:
+                self.get_logger().warn(f'Loi decode anh ({kind}): {exc}', throttle_duration_sec=5.0)
+                frame = None
+            if frame is not None:
+                self.process_frame(frame)
             return
-        frame = self.latest_frame
-        self.latest_frame = None
-        self.process_frame(frame)
+
+        if self.latest_frame is not None:
+            frame = self.latest_frame
+            self.latest_frame = None
+            self.process_frame(frame)
+            return
+
+        if self.show_window:
+            # Only show waiting screen before first frame or if camera truly drops > 2.5s
+            if self.last_frame_rx_mono == 0.0 or (time.monotonic() - self.last_frame_rx_mono) > 2.5:
+                blank = np.zeros((500, 500, 3), dtype=np.uint8)
+                cv2.putText(blank, f'Dang cho anh tu {getattr(self, "active_cam_topic", self.args.camera_topic)} ...',
+                            (18, 250), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 255), 2)
+                cv2.imshow(self.win_name, blank)
+            if (cv2.waitKey(1) & 0xFF) == ord('q'):
+                rclpy.shutdown()
 
     def _run_yolo_people(self, frame: np.ndarray, use_deep: bool = True):
         img_h, img_w = frame.shape[:2]
+        img_area = float(max(img_w * img_h, 1))
         results = self.model.predict(
             frame, classes=[0], conf=self.conf_threshold, imgsz=self.yolo_imgsz, verbose=False
         )
-        dets = []
+        raw_boxes = []
+        raw_confs = []
         if results and results[0].boxes is not None:
             for b in results[0].boxes:
-                xyxy = b.xyxy[0].cpu().numpy().tolist()
-                conf = float(b.conf[0].cpu().numpy())
-                feat = extract_appearance_feature(frame, xyxy, use_deep=use_deep)
-                if feat is None:
-                    continue
-                x1, y1, x2, y2 = xyxy
-                dets.append({
-                    'box': xyxy,
-                    'conf': conf,
-                    'feat': feat,
-                    'cx': 0.5 * (x1 + x2) / img_w,
-                    'cy': 0.5 * (y1 + y2) / img_h,
-                    'area': (x2 - x1) * (y2 - y1),
-                })
+                raw_boxes.append(b.xyxy[0].cpu().numpy().tolist())
+                raw_confs.append(float(b.conf[0].cpu().numpy()))
+
+        embs = extract_deep_embeddings_batch(frame, raw_boxes) if (use_deep and raw_boxes) else ([None] * len(raw_boxes))
+
+        dets = []
+        for xyxy, conf, emb in zip(raw_boxes, raw_confs, embs):
+            feat = extract_appearance_feature(frame, xyxy, use_deep=False, precomputed_emb=emb)
+            if feat is None:
+                continue
+            x1, y1, x2, y2 = xyxy
+            area = (x2 - x1) * (y2 - y1)
+            dets.append({
+                'box': xyxy,
+                'conf': conf,
+                'feat': feat,
+                'cx': 0.5 * (x1 + x2) / img_w,
+                'cy': 0.5 * (y1 + y2) / img_h,
+                'area': area,
+                'area_frac': area / img_area,
+                'sim_to_target': 0.0,
+            })
         return dets
 
     def _compute_bearing_and_dist(self, box, img_w: int, img_h: int):
@@ -330,7 +452,8 @@ class RearCameraVisionNode(Node):
 
         bh_frac = max(0.08, (y2 - y1) / max(img_h, 1))
         focal_frac = 0.5 / math.tan(0.5 * self.vfov_rad)
-        clipped = (y1 <= 4) or (y2 >= img_h - 4)
+        clip_m = max(2, int(round(0.008 * img_h)))
+        clipped = (y1 <= clip_m) or (y2 >= img_h - clip_m)
         eff_h = self.person_height_m * (0.65 if clipped else 1.0)
         coarse_dist = max(0.4, min(6.0, (eff_h * focal_frac) / bh_frac))
         return bearing_base, offset, coarse_dist
@@ -357,12 +480,14 @@ class RearCameraVisionNode(Node):
         self.last_crowd_mono = 0.0
         self.distractor_gallery = []
         self.ignored_hand_until = 0.0
+        self.reacquire_gesture_guard_until = 0.0
         self.active_zone_name = ''
         self.last_matched_idx = None
         self.last_matched_sim = 0.0
         self.last_occluded = False
         self.last_in_crowd_guard = False
         self.last_yolo_mono = 0.0
+        self.last_hands_mono = 0.0
 
     @staticmethod
     def _appearance_sim_detailed(ref_feat, det, img_h: int):
@@ -370,8 +495,8 @@ class RearCameraVisionNode(Node):
             return 0.0, 0.0, 0.0, -1.0
         y1, y2 = det['box'][1], det['box'][3]
         bh = max(1.0, y2 - y1)
-        top_clipped = y1 <= 10
-        bottom_clipped = y2 >= (img_h - 12)
+        top_clipped = y1 <= max(4, int(round(0.02 * img_h)))
+        bottom_clipped = y2 >= (img_h - max(5, int(round(0.024 * img_h))))
         # Only ignore pants when a short head/shoulders box peeks over the bottom edge;
         # full standing boxes (bh >= 45% frame height) still show thighs/pants cleanly!
         use_upper_only = bottom_clipped and (not top_clipped) and (bh < 0.45 * max(img_h, 1))
@@ -412,17 +537,25 @@ class RearCameraVisionNode(Node):
         if target_idx is None or not detections:
             return
         tbox = detections[target_idx]['box']
+        tcx = detections[target_idx]['cx']
         for j, det in enumerate(detections):
             if j == target_idx:
                 continue
-            if det['area'] < 1500.0:
+            if det.get('area_frac', det['area'] / 250000.0) < 0.006:
                 continue
             # Do not store blended patches when stranger overlaps target heavily
-            if self._iou(tbox, det['box']) > 0.20:
+            iou_t = self._iou(tbox, det['box'])
+            if iou_t > 0.20:
                 continue
-            # Do not add near-identical outfits into negative gallery (prevents self-rejection later)
+            # When bystander is physically well-separated from TARGET (or confirmed by LiDAR distractor),
+            # memorize them even if wearing a similar-colored dark jacket (skip only near-identical clones!)
             sim_to_target = self._target_similarity(det, img_h)
-            if sim_to_target >= min(0.65, max(0.55, target_sim - 0.08)):
+            well_separated = (iou_t < 0.08 and abs(det['cx'] - tcx) >= 0.16) or bool(det.get('lidar_is_distractor', False))
+            if well_separated:
+                sim_skip = min(0.82, max(0.68, target_sim - 0.02))
+            else:
+                sim_skip = min(0.72, max(0.58, target_sim - 0.05))
+            if sim_to_target >= sim_skip:
                 continue
 
             # Merge into existing stranger slot if similar, else append new slot
@@ -450,7 +583,7 @@ class RearCameraVisionNode(Node):
 
     def _memorize_rejected_stranger(self, det, target_sim: float, img_h: int, now: float):
         """Remember a clearly different stranger who walked in while target was out of frame."""
-        if det is None or det['area'] < 2500.0 or target_sim >= 0.54:
+        if det is None or det.get('area_frac', det['area'] / 250000.0) < 0.010 or target_sim >= 0.54:
             return
         best_g = None
         best_gsim = 0.0
@@ -577,6 +710,7 @@ class RearCameraVisionNode(Node):
         # Same-frame zero-latency target lock onto the exact person who raised their hand!
         self.active_zone_name = zone['name']
         self.pending_lock_point = (hand_cx, hand_cy)
+        self.pending_lock_until = now + 2.0
         self.last_status_text = f"DA CHON: [{zone['id']}] {zone['name']} (KHOA MUC TIEU!)"
         self.last_status_until = now + 4.0
         self.get_logger().info(
@@ -592,23 +726,27 @@ class RearCameraVisionNode(Node):
             self._fps_t0 = now
             self._fps_n = 0
 
-        # Upscale small 250x250 preview modestly to 500px wide (faster than 640px, still clear for hands)
+        # Process at native OAK-D resolution (250x250) instead of upscaling 4x to 500x500 before AI;
+        # only downscale oversized webcam frames (> 480px) to keep MediaPipe/YOLO fast on CPU.
         h0, w0 = frame.shape[:2]
-        target_w = 500
-        if w0 < target_w:
-            scale = target_w / float(w0)
-            frame = cv2.resize(frame, (target_w, int(round(h0 * scale))), interpolation=cv2.INTER_LINEAR)
+        if w0 > 480:
+            scale = 480.0 / float(w0)
+            frame = cv2.resize(frame, (480, int(round(h0 * scale))), interpolation=cv2.INTER_AREA)
 
         if self.mirror:
             frame = cv2.flip(frame, 1)
 
         img_h, img_w = frame.shape[:2]
-        self.last_display_size = (img_w, img_h)
+
+        # Expire stale lock requests when nobody is in frame so YOLO never spins at 100%
+        if (self.pending_lock_point is not None or self.pending_lock_center) and now > self.pending_lock_until:
+            self.pending_lock_point = None
+            self.pending_lock_center = False
 
         # ---- 1. Time-gated YOLOv8n Person Re-ID (runs 100% of frames at <=6 Hz, no stale reuse/publish!) ----
         pending_lock = (self.pending_lock_point is not None) or self.pending_lock_center
         yolo_period = self.yolo_min_period_sec if self.locked else 0.35
-        run_yolo = pending_lock or ((now - self.last_yolo_mono) >= yolo_period)
+        run_yolo = (pending_lock and (now - self.last_yolo_mono) >= 0.12) or ((now - self.last_yolo_mono) >= yolo_period)
         force_publish = False
 
         if run_yolo:
@@ -642,6 +780,7 @@ class RearCameraVisionNode(Node):
 
         if run_yolo:
             self._prune_distractor_gallery(now)
+            lidar_fresh, has_tp, tp_active, tp_age = self._enrich_detections_with_lidar(detections, img_w, img_h, now)
             matched_idx = None
             matched_sim = 0.0
             occluded = False
@@ -659,26 +798,44 @@ class RearCameraVisionNode(Node):
                 scored = []
                 for i, det in enumerate(detections):
                     app_sim, sim_u, sim_l, emb_sim = self._target_similarity_detailed(det, img_h)
+                    det['sim_to_target'] = app_sim
                     stranger_sim = self._max_distractor_similarity(det, img_h)
                     dist_norm = math.hypot(det['cx'] - self.last_target_cx, det['cy'] - self.last_target_cy)
                     spatial_sim = max(0.0, 1.0 - dist_norm / (0.55 if dt_missing < 1.5 else 1.20))
                     # Penalize detections that match a memorized nearby stranger better than our target
                     stranger_pen = max(0.0, stranger_sim - app_sim) * 0.65 if stranger_sim >= 0.50 else 0.0
+                    # Bidirectional LiDAR geometric fusion cue (bounded so appearance stays primary!)
+                    lidar_bonus = 0.0
+                    if det.get('lidar_is_target', False):
+                        lidar_bonus = 0.07
+                    elif det.get('lidar_is_distractor', False):
+                        lidar_bonus = -0.12
+                    elif has_tp and tp_age <= 3.0 and det.get('lidar_target_diff_deg', 999.0) >= 25.0:
+                        lidar_bonus = -0.06
                     # Keep spatial continuity strictly as a gentle tie-breaker (<= 15%), never overriding appearance!
                     combined = (
                         (0.85 * app_sim + 0.15 * spatial_sim)
                         if (dt_missing < 1.5 and not self.target_was_absent)
                         else (0.95 * app_sim + 0.05 * spatial_sim)
-                    ) - stranger_pen
+                    ) - stranger_pen + lidar_bonus
                     scored.append((i, app_sim, sim_u, sim_l, emb_sim, stranger_sim, dist_norm, spatial_sim, combined))
 
                 scored.sort(key=lambda x: x[8], reverse=True)
                 best_i, best_app, best_su, best_sl, best_emb, best_stranger, best_dnorm, _best_sp, _best_comb = scored[0]
                 best_det = detections[best_i]
                 _b_rad, _b_off, best_coarse_dist = self._compute_bearing_and_dist(best_det['box'], img_w, img_h)
+                best_lidar_is_dist = bool(best_det.get('lidar_is_distractor', False))
+                best_lidar_is_tgt = bool(best_det.get('lidar_is_target', False))
+                best_lidar_tdiff = float(best_det.get('lidar_target_diff_deg', 999.0))
+                best_top_clipped = best_det['box'][1] <= max(4, int(round(0.02 * img_h)))
+                best_bot_clipped = best_det['box'][3] >= (img_h - max(5, int(round(0.024 * img_h))))
 
-                # Treat a sudden large jump across the frame as a fresh re-acquisition too!
-                if (not needs_reacquire) and best_dnorm >= 0.32:
+                # Treat a sudden large jump across the frame OR away from LiDAR Target footsteps as re-acquisition!
+                if (not needs_reacquire) and (
+                    best_dnorm >= 0.32
+                    or (has_tp and tp_age <= 3.0 and best_lidar_tdiff >= 24.0)
+                    or best_lidar_is_dist
+                ):
                     needs_reacquire = True
 
                 # Contextual top-1 vs top-2 margin guard (ONLY when re-acquiring OR 2 boxes are close/overlapping)
@@ -690,10 +847,12 @@ class RearCameraVisionNode(Node):
                         self._iou(best_det['box'], sec_det['box']) > 0.10
                         or abs(best_det['cx'] - sec_det['cx']) < 0.15
                     )
-                    if (needs_reacquire or boxes_close) and sec_app >= 0.45 and (best_app - sec_app) < 0.05:
+                    # If LiDAR strongly confirms best_det as TARGET while sec_det is DISTRACTOR, resolve tie safely!
+                    lidar_breaks_tie = best_lidar_is_tgt and bool(sec_det.get('lidar_is_distractor', False))
+                    if (not lidar_breaks_tie) and (needs_reacquire or boxes_close) and sec_app >= 0.45 and (best_app - sec_app) < 0.05:
                         ambiguous_rejected = True
 
-                # Three-tier Re-ID threshold:
+                # Three-tier Re-ID threshold + LiDAR footstep guards:
                 #   1) RE-ACQUISITION (target had left frame / occluded / jump): STRICT (0.58)
                 #   2) Crowd / within 5s crowd cooldown / larger move: STRICT (reid_threshold = 0.52)
                 #   3) Smooth continuous solo tracking (dt < 0.65s, same spot < 0.22): gentle 0.46 (preserves backlit!)
@@ -703,6 +862,24 @@ class RearCameraVisionNode(Node):
                     eff_thresh = self.reid_threshold
                 else:
                     eff_thresh = min(self.reid_threshold, 0.46)
+
+                req_reacq_streak = 2
+                if best_lidar_is_dist:
+                    # Box aligns with a LiDAR-tracked stranger's footsteps -> demand strong appearance proof!
+                    eff_thresh = max(eff_thresh, 0.70 if needs_reacquire else 0.68)
+                    req_reacq_streak = 3
+                elif needs_reacquire and (best_dnorm >= 0.30 or (has_tp and tp_age <= 3.0 and best_lidar_tdiff >= 24.0)):
+                    # Large spatial jump away from last camera & LiDAR target position
+                    eff_thresh = max(eff_thresh, 0.62)
+                    req_reacq_streak = 3 if in_crowd_guard else 2
+                elif needs_reacquire and in_crowd_guard and best_top_clipped and best_bot_clipped and (not best_lidar_is_tgt):
+                    # Close-up lens-blocking person hiding legs & face without LiDAR target confirmation
+                    eff_thresh = max(eff_thresh, 0.66)
+                    req_reacq_streak = 3
+                elif needs_reacquire and (not in_crowd_guard) and len(detections) == 1 and best_lidar_is_tgt:
+                    # Solo target confirmed right on LiDAR Target footsteps -> fast smooth re-acquisition!
+                    eff_thresh = min(eff_thresh, 0.54)
+                    req_reacq_streak = 1
 
                 # Negative Distractor Margin Rejection
                 rejected_as_stranger = False
@@ -714,12 +891,13 @@ class RearCameraVisionNode(Node):
                 # Extra strict checks during re-acquisition after target exited / occlusion:
                 reacquire_rejected = False
                 if needs_reacquire:
-                    if best_coarse_dist > 3.6 or best_det['area'] < 2800.0:
+                    if best_coarse_dist > 3.6 or best_det.get('area_frac', best_det['area'] / 250000.0) < 0.0112:
                         reacquire_rejected = True
                     if best_emb >= 0.0 and best_emb < self.reacquire_min_emb:
                         reacquire_rejected = True
                     bh_best = best_det['box'][3] - best_det['box'][1]
-                    if bh_best >= 0.45 * img_h and min(best_su, best_sl) < 0.40:
+                    # Only require BOTH upper & lower body >= 0.40 when neither half is cropped out of frame!
+                    if bh_best >= 0.45 * img_h and (not best_top_clipped) and (not best_bot_clipped) and min(best_su, best_sl) < 0.40:
                         reacquire_rejected = True
 
                 candidate_passes_raw = (
@@ -738,12 +916,15 @@ class RearCameraVisionNode(Node):
                     else:
                         self.reacquire_streak = 1
                     self.reacquire_cand_cx = best_det['cx']
-                    if self.reacquire_streak < 2:
+                    if self.reacquire_streak < req_reacq_streak:
                         reacquire_pending = True
                 elif not candidate_passes_raw:
                     self.reacquire_streak = 0
 
                 if candidate_passes_raw and (not reacquire_pending):
+                    if needs_reacquire:
+                        # Block instant cancel/zone-switch gestures for 2.0s right after any re-acquisition
+                        self.reacquire_gesture_guard_until = now + 2.0
                     matched_idx = best_i
                     matched_sim = best_app
                     self.occluded_streak = 0
@@ -758,8 +939,8 @@ class RearCameraVisionNode(Node):
                         j != best_i and self._iou(chosen['box'], other['box']) > 0.15
                         for j, other in enumerate(detections)
                     )
-                    chosen_top_clipped = chosen['box'][1] <= 10
-                    chosen_bottom_clipped = chosen['box'][3] >= (img_h - 12)
+                    chosen_top_clipped = chosen['box'][1] <= max(4, int(round(0.02 * img_h)))
+                    chosen_bottom_clipped = chosen['box'][3] >= (img_h - max(5, int(round(0.024 * img_h))))
                     tot_anc = self._appearance_sim_to(self.anchor_feat, chosen, img_h) if self.anchor_feat is not None else best_app
                     # Gently adapt appearance EMA ONLY when truly alone, anchored (>= 0.50), confident (>= 0.62)
                     if (
@@ -774,10 +955,10 @@ class RearCameraVisionNode(Node):
                         self.target_feat = update_appearance_ema(
                             self.target_feat, chosen['feat'], alpha=0.04, update_lower=(not chosen_bottom_clipped)
                         )
-                    if len(detections) >= 2 and matched_sim >= 0.62:
+                    if len(detections) >= 2 and matched_sim >= 0.60:
                         self._update_distractor_gallery(detections, matched_idx, matched_sim, img_h, now)
                 elif reacquire_pending:
-                    # Frame #1 of valid re-acquisition: wait for frame #2 WITHOUT incrementing occluded_streak!
+                    # Waiting for required consecutive frames of valid re-acquisition WITHOUT incrementing occluded_streak!
                     matched_idx = None
                     matched_sim = best_app
                     occluded = False
@@ -786,7 +967,7 @@ class RearCameraVisionNode(Node):
                     if self.occluded_streak >= 2:
                         # Target lost behind stranger/crowd -> require strict re-acquisition when returning!
                         self.target_was_absent = True
-                    req_streak = 2 if (rejected_as_stranger or ambiguous_rejected or needs_reacquire) else 3
+                    req_streak = 2 if (rejected_as_stranger or ambiguous_rejected or needs_reacquire or best_lidar_is_dist) else 3
                     occluded = (self.occluded_streak >= req_streak)
                     if occluded:
                         self.last_crowd_mono = now
@@ -802,9 +983,12 @@ class RearCameraVisionNode(Node):
             self.last_occluded = occluded
             self.last_in_crowd_guard = in_crowd_guard
 
-        # ---- 2. Smart-scheduled MediaPipe Hands (TARGET-GATED when locked so strangers cannot cancel/hijack!) ----
-        run_hands = (not self.locked) or (self.frame_idx % 3 == 0)
+        # ---- 2. Staggered MediaPipe Hands (avoids running on the same frame as YOLO to eliminate latency spikes!) ----
+        hands_period = 0.28 if self.locked else 0.18
+        dt_hands = now - self.last_hands_mono
+        run_hands = ((not run_yolo) and (dt_hands >= hands_period)) or (dt_hands >= (hands_period + 0.18))
         if run_hands:
+            self.last_hands_mono = now
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             res = self.hands.process(rgb)
             self.last_hands_res = res
@@ -841,13 +1025,14 @@ class RearCameraVisionNode(Node):
                 self.last_total_fingers = None
                 self.last_hand_centers = []
 
-        # Evaluate gesture hold progress
+        # Evaluate gesture hold progress (block gestures for 2.0s right after any re-acquisition!)
         total_fingers = self.last_total_fingers
         in_cooldown = (now - self.last_trigger_time) < self.cooldown_sec
+        in_reacq_guard = self.locked and (now < self.reacquire_gesture_guard_until)
         progress = 0.0
         gesture_label = ''
 
-        if total_fingers is not None and not in_cooldown:
+        if total_fingers is not None and (not in_cooldown) and (not in_reacq_guard):
             is_valid = (total_fingers == 0) or (total_fingers in self.zones_by_id)
             if is_valid:
                 req_hold = self.cancel_hold_sec if total_fingers == 0 else self.hold_sec
@@ -900,22 +1085,37 @@ class RearCameraVisionNode(Node):
         if run_yolo or force_publish or self.last_payload is None:
             visible = matched_idx is not None
             bearing_base, bearing_offset, coarse_dist = math.pi, 0.0, 0.0
+            lidar_dist_target = 0.0
+            lidar_leg_type = 'NONE'
             if visible and detections and matched_idx < len(detections):
                 bearing_base, bearing_offset, coarse_dist = self._compute_bearing_and_dist(
                     detections[matched_idx]['box'], img_w, img_h
                 )
+                lidar_dist_target = float(detections[matched_idx].get('lidar_dist_m', 0.0))
+                lidar_leg_type = str(detections[matched_idx].get('lidar_leg_type', 'NONE'))
 
             distractors_payload = []
             if self.locked and detections:
                 for j, det in enumerate(detections):
                     if j == matched_idx:
                         continue
+                    # When TARGET is visible (matched_idx != None), every other box is a confirmed bystander.
+                    # When TARGET is NOT visible (matched_idx is None) and ONLY 1 person is in frame, NEVER
+                    # tag a moderate-similarity close-up/backlit detection as a LiDAR distractor — doing so
+                    # creates a self-poisoning STRANGER-L loop that locks out the real target!
+                    if matched_idx is None and len(detections) == 1:
+                        det_sim = float(det.get('sim_to_target', 0.0))
+                        det_stranger_sim = self._max_distractor_similarity(det, img_h)
+                        is_known_stranger = (det_stranger_sim >= 0.52 and det_stranger_sim > det_sim + 0.03)
+                        if (not is_known_stranger) and (det_sim >= 0.44 or det.get('lidar_is_target', False)):
+                            continue
                     d_bear, _d_off, d_dist = self._compute_bearing_and_dist(det['box'], img_w, img_h)
                     distractors_payload.append({
                         'bearing_base_rad': round(d_bear, 4),
                         'coarse_dist_m': round(d_dist, 3),
                     })
 
+            lidar_rx_fresh = (self.lidar_status is not None) and ((now - self.lidar_rx_mono) <= 1.2)
             payload = {
                 'locked': self.locked,
                 'lock_seq': self.lock_seq,
@@ -925,6 +1125,9 @@ class RearCameraVisionNode(Node):
                 'bearing_base_rad': round(bearing_base, 4),
                 'bearing_offset_rear_rad': round(bearing_offset, 4),
                 'coarse_dist_m': round(coarse_dist, 3),
+                'lidar_fused': lidar_rx_fresh,
+                'lidar_dist_m': round(lidar_dist_target, 3),
+                'lidar_leg_type': lidar_leg_type,
                 'appearance_sim': round(matched_sim, 3),
                 'num_people': len(detections),
                 'distractors': distractors_payload,
@@ -938,26 +1141,47 @@ class RearCameraVisionNode(Node):
         else:
             payload = self.last_payload
 
-        # ---- 4. Draw unified HUD only if GUI or debug_image subscriber is active ----
-        need_draw = self.show_window or (self.pub_debug.get_subscription_count() > 0)
+        # ---- 4. Draw unified HUD only on frames that are actually shown or published ----
+        dbg_period = 0.08 if not self.show_window else 0.25
+        need_pub_dbg = (
+            self.pub_debug.get_subscription_count() > 0
+            and (now - self.last_debug_pub_mono) >= dbg_period
+        )
+        need_draw = self.show_window or need_pub_dbg
         if need_draw:
-            self._draw_hud(frame, detections, matched_idx, payload, total_fingers, gesture_label, progress, in_cooldown, now)
-            # Throttle /rear_camera/debug_image (~5 Hz @ 380px when embedded headless, <= 4 Hz @ 320px otherwise)
-            dbg_period = 0.18 if not self.show_window else 0.25
-            dbg_w = 380 if not self.show_window else 320
-            if self.pub_debug.get_subscription_count() > 0 and (now - self.last_debug_pub_mono) >= dbg_period:
+            hud_w = 500 if self.show_window else 360
+            if img_w != hud_w:
+                hud_h = int(round(hud_w * img_h / float(max(img_w, 1))))
+                interp = cv2.INTER_LINEAR if hud_w > img_w else cv2.INTER_AREA
+                hud_frame = cv2.resize(frame, (hud_w, hud_h), interpolation=interp)
+            else:
+                hud_frame = frame.copy()
+
+            self._draw_hud(
+                hud_frame, img_w, img_h, detections, matched_idx, payload,
+                total_fingers, gesture_label, progress, in_cooldown, now
+            )
+            if need_pub_dbg:
                 self.last_debug_pub_mono = now
                 stamp = self.latest_stamp if self.latest_stamp is not None else self.get_clock().now().to_msg()
-                dbg = cv2.resize(frame, (dbg_w, int(round(dbg_w * frame.shape[0] / max(frame.shape[1], 1)))),
-                                 interpolation=cv2.INTER_AREA)
+                if self.show_window and hud_frame.shape[1] > 320:
+                    dbg = cv2.resize(
+                        hud_frame,
+                        (320, int(round(320 * hud_frame.shape[0] / max(hud_frame.shape[1], 1)))),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                else:
+                    dbg = hud_frame
                 self.pub_debug.publish(bgr_to_image_msg(dbg, stamp))
             if self.show_window:
-                cv2.imshow(self.win_name, frame)
+                self.last_display_size = (hud_frame.shape[1], hud_frame.shape[0])
+                cv2.imshow(self.win_name, hud_frame)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord('q'):
                     rclpy.shutdown()
                 elif key == ord('l'):
                     self.pending_lock_center = True
+                    self.pending_lock_until = time.monotonic() + 2.0
                 elif key == ord('u'):
                     self._clear_lock_state()
                     self.get_logger().info('[RE-ID] Da mo khoa muc tieu (UNLOCKED).')
@@ -966,35 +1190,49 @@ class RearCameraVisionNode(Node):
                 elif key == ord('m'):
                     self.mirror = not self.mirror
 
-    def _draw_hud(self, frame, detections, matched_idx, payload, total_fingers, gesture_label, progress, in_cooldown, now):
+    def _draw_hud(self, frame, src_w, src_h, detections, matched_idx, payload, total_fingers, gesture_label, progress, in_cooldown, now):
         h, w = frame.shape[:2]
+        sx = w / float(max(src_w, 1))
+        sy = h / float(max(src_h, 1))
 
         # Draw hand landmarks
         if self.last_hands_res and self.last_hands_res.multi_hand_landmarks:
             for hl in self.last_hands_res.multi_hand_landmarks:
                 self.mp_draw.draw_landmarks(frame, hl, self.mp_hands.HAND_CONNECTIONS)
 
+        fs = min(1.0, w / 500.0)
+        bar_h = max(56, int(round(82 * fs)))
+
         # Draw person boxes
         for i, det in enumerate(detections):
-            x1, y1, x2, y2 = [int(v) for v in det['box']]
+            bx1, by1, bx2, by2 = det['box']
+            x1, y1, x2, y2 = int(bx1 * sx), int(by1 * sy), int(bx2 * sx), int(by2 * sy)
             if i == matched_idx:
                 color = (0, 235, 80)
                 deg = math.degrees(payload['bearing_offset_rear_rad'])
-                label = f"TARGET sim={payload['appearance_sim']:.2f} {deg:+.0f}deg"
-                thick = 3
+                ld = float(det.get('lidar_dist_m', 0.0))
+                lt = det.get('lidar_leg_type', 'NONE')
+                l_tag = f' {ld:.1f}m' + (' 2L' if lt == 'TWO_LEG' else '') if ld > 0.1 else ''
+                label = f"TARGET {payload['appearance_sim']:.2f} {deg:+.0f}d{l_tag}"
+                thick = 2 if fs < 0.85 else 3
             else:
-                color = (0, 175, 255) if self.locked else (190, 190, 190)
-                sim_p = self._target_similarity(det, h) if self.locked else 0.0
-                label = f'PASSERBY ({sim_p:.2f})' if self.locked else f"Person ({det['conf']:.2f})"
-                thick = 2
+                is_ldist = bool(det.get('lidar_is_distractor', False))
+                color = (0, 110, 255) if (self.locked and is_ldist) else ((0, 175, 255) if self.locked else (190, 190, 190))
+                sim_p = float(det.get('sim_to_target', 0.0)) if self.locked else 0.0
+                if self.locked:
+                    label = f"STRANGER-L ({sim_p:.2f})" if is_ldist else f"PASSERBY ({sim_p:.2f})"
+                else:
+                    ld = float(det.get('lidar_dist_m', 0.0))
+                    label = f"Person ({det['conf']:.2f})" + (f" {ld:.1f}m" if ld > 0.1 else '')
+                thick = 1 if fs < 0.85 else 2
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, thick)
-            cv2.putText(frame, label, (x1, max(18, y1 - 6)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 2, cv2.LINE_AA)
+            cv2.putText(frame, label, (x1, max(14, y1 - 5)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.44 * fs, color, 1 if fs < 0.85 else 2, cv2.LINE_AA)
 
-        # Top translucent HUD bar
-        ov = frame.copy()
-        cv2.rectangle(ov, (0, 0), (w, 82), (22, 26, 32), -1)
-        cv2.addWeighted(ov, 0.72, frame, 0.28, 0, frame)
+        # Top translucent HUD bar (blend top slice only — avoids full-frame copy)
+        roi = frame[:bar_h, :]
+        bg = np.full_like(roi, (22, 26, 32))
+        cv2.addWeighted(bg, 0.72, roi, 0.28, 0, roi)
 
         # Line 1: Re-ID status + FPS
         if not self.locked:
@@ -1010,37 +1248,46 @@ class RearCameraVisionNode(Node):
             r_txt = 'OUT OF CAM FOV -> LiDAR 360 giu track'
             r_col = (0, 230, 255)
 
-        cv2.putText(frame, r_txt, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, r_col, 2, cv2.LINE_AA)
-        cv2.putText(frame, f'{self.fps:.1f} FPS', (w - 78, 22),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.46, (180, 235, 180), 1, cv2.LINE_AA)
+        y_l1 = int(round(22 * fs))
+        cv2.putText(frame, r_txt, (6, y_l1), cv2.FONT_HERSHEY_SIMPLEX, 0.46 * fs, r_col, 1 if fs < 0.85 else 2, cv2.LINE_AA)
+        l_ok = (self.lidar_status is not None) and ((now - self.lidar_rx_mono) <= 1.2)
+        fps_str = f'L+C {self.fps:.1f}' if l_ok else f'{self.fps:.1f} FPS'
+        fps_col = (100, 255, 220) if l_ok else (180, 235, 180)
+        cv2.putText(frame, fps_str, (w - int(round(80 * fs)), y_l1),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.44 * fs, fps_col, 1, cv2.LINE_AA)
 
         # Line 2: Gesture progress bar
-        bx1, by1, bx2, by2 = 8, 32, w - 8, 50
+        bx1, by1, bx2, by2 = 6, int(round(32 * fs)), w - 6, int(round(50 * fs))
         cv2.rectangle(frame, (bx1, by1), (bx2, by2), (90, 90, 90), 1)
         if progress > 0.0:
             fx = bx1 + int((bx2 - bx1) * progress)
             bcol = (0, 220, 100) if total_fingers != 0 else (50, 70, 255)
             cv2.rectangle(frame, (bx1 + 1, by1 + 1), (fx, by2 - 1), bcol, -1)
-            cv2.putText(frame, f'{gesture_label} ({int(progress * 100)}%)', (bx1 + 6, by2 - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (15, 15, 15), 1, cv2.LINE_AA)
+            cv2.putText(frame, f'{gesture_label} ({int(progress * 100)}%)', (bx1 + 4, by2 - 3),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.41 * fs, (15, 15, 15), 1, cv2.LINE_AA)
         elif in_cooldown:
             rem = max(0.0, self.cooldown_sec - (now - self.last_trigger_time))
-            cv2.putText(frame, f'Da chot lenh! Cooldown {rem:.1f}s', (bx1 + 6, by2 - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (100, 255, 140), 1, cv2.LINE_AA)
+            cv2.putText(frame, f'Da chot lenh! Cooldown {rem:.1f}s', (bx1 + 4, by2 - 3),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.41 * fs, (100, 255, 140), 1, cv2.LINE_AA)
+        elif now < self.reacquire_gesture_guard_until and self.locked:
+            rem_g = max(0.0, self.reacquire_gesture_guard_until - now)
+            cv2.putText(frame, f'Cho on dinh sau xac nhan lai ({rem_g:.1f}s)', (bx1 + 4, by2 - 3),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.41 * fs, (0, 220, 255), 1, cv2.LINE_AA)
         elif now < self.ignored_hand_until:
-            cv2.putText(frame, 'Bo qua cu chi tu nguoi la (ngoai vung TARGET)', (bx1 + 6, by2 - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 180, 255), 1, cv2.LINE_AA)
+            cv2.putText(frame, 'Bo qua cu chi tu nguoi la (ngoai vung TARGET)', (bx1 + 4, by2 - 3),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.41 * fs, (0, 180, 255), 1, cv2.LINE_AA)
         else:
-            cv2.putText(frame, 'Cu chi: 1..9 ngon = chon khu | Nam tay = Dung', (bx1 + 6, by2 - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (185, 185, 185), 1, cv2.LINE_AA)
+            cv2.putText(frame, 'Cu chi: 1..9 ngon = chon khu | Nam tay = Dung', (bx1 + 4, by2 - 3),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.41 * fs, (185, 185, 185), 1, cv2.LINE_AA)
 
         # Line 3: Status / keys
+        y_l3 = int(round(71 * fs))
         if now < self.last_status_until:
-            cv2.putText(frame, self.last_status_text, (8, 72),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (100, 255, 140), 2, cv2.LINE_AA)
+            cv2.putText(frame, self.last_status_text, (6, y_l3),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.46 * fs, (100, 255, 140), 1 if fs < 0.85 else 2, cv2.LINE_AA)
         else:
-            cv2.putText(frame, '[Click/l] Khoa  [u] Mo khoa  [c] Huy  [m] Lat  [q] Thoat', (8, 72),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.41, (175, 175, 175), 1, cv2.LINE_AA)
+            cv2.putText(frame, '[Click/l] Khoa  [u] Mo khoa  [c] Huy  [m] Lat  [q] Thoat', (6, y_l3),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.40 * fs, (175, 175, 175), 1, cv2.LINE_AA)
 
     def destroy_node(self):
         if self.cap is not None:
@@ -1084,6 +1331,8 @@ def main():
     parser.add_argument('--conf', type=float, default=0.32)
     parser.add_argument('--imgsz', type=int, default=256,
                         help='YOLO inference image size (default: 256 for smooth 8-10 FPS on CPU)')
+    parser.add_argument('--cpu-threads', type=int, default=2,
+                        help='Max CPU threads for PyTorch/OpenCV to avoid starving Nav2/RViz2 (default: 2, 0=auto)')
     parser.add_argument('--person-height-m', type=float, default=1.70)
     parser.add_argument('--flip-bearing', action='store_true')
     parser.add_argument('--mirror', action='store_true')

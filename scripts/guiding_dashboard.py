@@ -76,6 +76,7 @@ WORKSPACE = os.path.dirname(SCRIPTS_DIR)
 LAUNCH_DIR = os.path.join(WORKSPACE, 'launch')
 ZONES_FILE = os.path.join(WORKSPACE, 'config', 'lab_zones.yaml')
 RVIZ_CONFIG = os.path.join(WORKSPACE, 'rviz', 'navigation.rviz')
+LOGS_DIR = os.path.join(WORKSPACE, 'logs')
 
 DEFAULT_ROBOT_IP = os.environ.get('ROS_DISCOVERY_SERVER', '10.11.97.121:11811').split(':')[0] or '10.11.97.121'
 DEFAULT_DOMAIN_ID = os.environ.get('ROS_DOMAIN_ID', '0')
@@ -189,6 +190,8 @@ class ManagedProcess:
         self.proc = None
         self._stop_lock = threading.Lock()
         self.started_mono = 0.0
+        self._expected_stop = False
+        self.crashed = False
 
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -197,6 +200,8 @@ class ManagedProcess:
         with self._stop_lock:
             if self.is_running():
                 return
+            self._expected_stop = False
+            self.crashed = False
             self.on_log(self.key, f'>>> Khoi chay {self.title} ...')
             self.proc = subprocess.Popen(
                 ['bash', '-c', bash_cmd],
@@ -224,13 +229,19 @@ class ManagedProcess:
         finally:
             rc = proc.wait()
             with self._stop_lock:
+                expected = self._expected_stop
                 if self.proc is proc:
                     self.proc = None
-            self.on_log(self.key, f'--- {self.title} da dung (exit={rc}) ---')
+                self.crashed = (not expected)
+            if not expected:
+                self.on_log(self.key, f'!!! CANH BAO: {self.title} TU THOAT DOT NGOT (exit={rc}) !!!')
+            else:
+                self.on_log(self.key, f'--- {self.title} da dung (exit={rc}) ---')
             self.on_state(self.key, False)
 
     def stop(self, use_sigint: bool = False):
         with self._stop_lock:
+            self._expected_stop = True
             proc = self.proc
         if proc is None or proc.poll() is not None:
             return
@@ -353,7 +364,7 @@ class RosTelemetryThread(QThread):
                 self._pub_audio = node.create_publisher(AudioNoteVector, '/cmd_audio', 10)
 
             while self._running and rclpy.ok():
-                rclpy.spin_once(node, timeout_sec=0.05)
+                rclpy.spin_once(node, timeout_sec=0.02)
                 now = time.monotonic()
                 if now - self._last_scan_emit >= 1.0:
                     self._last_scan_emit = now
@@ -487,7 +498,7 @@ class ClickableCameraLabel(QLabel):
     def _update_scaled(self):
         if self._last_pixmap is None:
             return
-        scaled = self._last_pixmap.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        scaled = self._last_pixmap.scaled(self.size(), Qt.KeepAspectRatio, Qt.FastTransformation)
         self.setPixmap(scaled)
         x0 = (self.width() - scaled.width()) / 2.0
         y0 = (self.height() - scaled.height()) / 2.0
@@ -615,6 +626,15 @@ class GuidingDashboard(QMainWindow):
         self.log_history = collections.deque(maxlen=1200)
         self.bag_start_mono = None
         self.last_sup_mono = 0.0
+        self.log_file = None
+        self.log_file_path = None
+        try:
+            os.makedirs(LOGS_DIR, exist_ok=True)
+            ts_tag = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+            self.log_file_path = os.path.join(LOGS_DIR, f'dashboard_{ts_tag}.log')
+            self.log_file = open(self.log_file_path, 'a', encoding='utf-8', buffering=1)
+        except Exception:
+            self.log_file = None
 
         self.log_signal.connect(self._append_log)
         self.proc_state_signal.connect(self._on_proc_state_changed)
@@ -707,7 +727,8 @@ class GuidingDashboard(QMainWindow):
         h_lay.addWidget(self.ed_domain)
 
         self.chk_compressed = QCheckBox('Nen JPEG')
-        self.chk_compressed.setToolTip('Doc anh nen /compressed (giam 18x bang thong Wi-Fi - can bat Relay JPEG tren Pi)')
+        self.chk_compressed.setChecked(True)
+        self.chk_compressed.setToolTip('Doc anh nen /oakd/rgb/preview/image_raw/compressed (~14 KB/frame, giam 13x bang thong Wi-Fi - OAK-D phat san)')
         h_lay.addWidget(self.chk_compressed)
 
         self.chk_embed_cam = QCheckBox('Nhung Camera')
@@ -1173,11 +1194,15 @@ class GuidingDashboard(QMainWindow):
             return
 
         if key in self.mod_dots:
+            crashed = (not running) and bool(self.procs[key].crashed)
+            dot_col = '#22c55e' if running else ('#ef4444' if crashed else '#475569')
             self.mod_dots[key].setStyleSheet(
-                f'color: {"#22c55e" if running else "#475569"}; font-size: 14px; border: none; background: transparent;'
+                f'color: {dot_col}; font-size: 14px; border: none; background: transparent;'
             )
-            self.mod_btns[key].setText('Tat' if running else 'Bat')
-            self.mod_btns[key].setStyleSheet('background-color: #991b1b;' if running else '')
+            self.mod_btns[key].setText('Tat' if running else ('Loi! Bat' if crashed else 'Bat'))
+            self.mod_btns[key].setStyleSheet(
+                'background-color: #991b1b;' if running else ('background-color: #dc2626;' if crashed else '')
+            )
 
     def _on_ping(self, ok: bool, rtt: float):
         if not ok:
@@ -1223,6 +1248,10 @@ class GuidingDashboard(QMainWindow):
         self.lbl_fsm.setText(f'{fsm}{"  [COI!]" if alert else ""}')
         self.lbl_fsm.setStyleSheet(f'background-color: {bg}; color: {fg}; font-size: 13px; font-weight: 800; padding: 6px 12px; border-radius: 6px;')
         self.lbl_trk.setText(f'Tracker: {trk}')
+        if trk == 'TRACKER_OFFLINE':
+            self.lbl_trk.setStyleSheet('color: #ef4444; font-weight: bold;')
+        else:
+            self.lbl_trk.setStyleSheet('')
         self.lbl_ctrl_live.setText(f'Dang chay: {ctrl}')
 
         self.card_dist.val_label.setText(f'{dist:.2f} m' if vis else 'MAT DAU')
@@ -1275,6 +1304,11 @@ class GuidingDashboard(QMainWindow):
         ts = datetime.datetime.now().strftime('%H:%M:%S')
         entry = (source, f'[{ts}] [{source.upper():10s}] {text}')
         self.log_history.append(entry)
+        if self.log_file is not None:
+            try:
+                self.log_file.write(entry[1] + '\n')
+            except Exception:
+                pass
         flt = self.cmb_log_filter.currentData()
         if flt == 'all' or flt == source:
             self.txt_log.appendPlainText(entry[1])
@@ -1294,6 +1328,13 @@ class GuidingDashboard(QMainWindow):
         self._stop_all_modules()
         self.ping_worker.stop()
         self.ros_thread.stop()
+        if self.log_file is not None:
+            try:
+                self.log_file.flush()
+                self.log_file.close()
+            except Exception:
+                pass
+            self.log_file = None
         event.accept()
 
 

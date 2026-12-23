@@ -16,6 +16,7 @@ Publishes:
 """
 
 import argparse
+import array
 import json
 import math
 import os
@@ -65,7 +66,10 @@ def bgr_to_image_msg(frame: np.ndarray, header_stamp, frame_id: str = 'oakd_rgb_
     msg.encoding = 'bgr8'
     msg.is_bigendian = 0
     msg.step = frame.shape[1] * 3
-    msg.data = frame.tobytes()
+    # Bypass rclpy's pure-Python per-byte setter loop (~60ms -> 0.15ms per 360x360 frame!)
+    buf = array.array('B')
+    buf.frombytes(np.ascontiguousarray(frame).tobytes())
+    msg._data = buf
     return msg
 
 

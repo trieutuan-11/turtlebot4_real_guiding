@@ -137,6 +137,8 @@ def _build_tracker(clock_fn, on_rel, on_status):
     trk.nearby_leg_dist = 0.0
     trk.nearby_leg_angle = math.pi
     trk.nearby_leg_type = 'NONE'
+    trk._last_rear_cands = []
+    trk._last_now = 0.0
     trk.pub_rel = _CapturePub(on_rel)
     trk.pub_status = _CapturePub(on_status)
     trk.pub_marker = _CapturePub()

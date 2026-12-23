@@ -23,6 +23,7 @@ Publishes:
 """
 
 import argparse
+import array
 import json
 import math
 import os
@@ -75,28 +76,53 @@ def _get_deep_reid_net():
     return _DEEP_REID_NET
 
 
-def extract_deep_embedding(frame_bgr: np.ndarray, box):
-    """Extract L2-normalized 576-d MobileNetV3-Small embedding (~7ms CPU); returns None if unavailable."""
+def extract_deep_embeddings_batch(frame_bgr: np.ndarray, boxes):
+    """Extract L2-normalized 576-d MobileNetV3-Small embeddings for multiple boxes in ONE batched pass."""
+    if not boxes:
+        return []
     pair = _get_deep_reid_net()
     if pair is None:
-        return None
+        return [None] * len(boxes)
     torch_mod, net = pair
     h_img, w_img = frame_bgr.shape[:2]
-    x1, y1, x2, y2 = [int(v) for v in box]
-    x1, y1 = max(0, x1), max(0, y1)
-    x2, y2 = min(w_img, x2), min(h_img, y2)
-    if (x2 - x1) < 16 or (y2 - y1) < 24:
-        return None
-    crop = frame_bgr[y1:y2, x1:x2]
-    rgb = cv2.cvtColor(cv2.resize(crop, (80, 160), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB)
-    arr = rgb.astype(np.float32).transpose(2, 0, 1) / 255.0
-    arr = (arr - _DEEP_REID_MEAN) / _DEEP_REID_STD
+    min_bw = max(10, int(round(0.032 * w_img)))
+    min_bh = max(16, int(round(0.048 * h_img)))
+
+    valid_idx = []
+    tensors = []
+    for idx, box in enumerate(boxes):
+        x1, y1, x2, y2 = [int(v) for v in box]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w_img, x2), min(h_img, y2)
+        if (x2 - x1) < min_bw or (y2 - y1) < min_bh:
+            continue
+        crop = frame_bgr[y1:y2, x1:x2]
+        rgb = cv2.cvtColor(cv2.resize(crop, (80, 160), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB)
+        arr = rgb.astype(np.float32).transpose(2, 0, 1) / 255.0
+        arr = (arr - _DEEP_REID_MEAN) / _DEEP_REID_STD
+        valid_idx.append(idx)
+        tensors.append(arr)
+
+    out = [None] * len(boxes)
+    if not tensors:
+        return out
+
+    batch = np.stack(tensors, axis=0)
     with torch_mod.no_grad():
-        vec = net(torch_mod.from_numpy(arr).unsqueeze(0))[0].numpy().astype(np.float32)
-    norm = float(np.linalg.norm(vec))
-    if norm < 1e-8:
-        return None
-    return vec / norm
+        vecs = net(torch_mod.from_numpy(batch)).numpy().astype(np.float32)
+
+    for k, orig_idx in enumerate(valid_idx):
+        vec = vecs[k]
+        norm = float(np.linalg.norm(vec))
+        if norm >= 1e-8:
+            out[orig_idx] = vec / norm
+    return out
+
+
+def extract_deep_embedding(frame_bgr: np.ndarray, box):
+    """Extract L2-normalized 576-d MobileNetV3-Small embedding (~7ms CPU); returns None if unavailable."""
+    res = extract_deep_embeddings_batch(frame_bgr, [box])
+    return res[0] if res else None
 
 
 def normalize_angle(a: float) -> float:
@@ -128,11 +154,13 @@ def bgr_to_image_msg(frame: np.ndarray, stamp, frame_id: str = 'oakd_rgb_camera_
     msg.encoding = 'bgr8'
     msg.is_bigendian = 0
     msg.step = frame.shape[1] * 3
-    msg.data = frame.tobytes()
+    buf = array.array('B')
+    buf.frombytes(np.ascontiguousarray(frame).tobytes())
+    msg._data = buf
     return msg
 
 
-def extract_appearance_feature(frame_bgr: np.ndarray, box, use_deep: bool = True):
+def extract_appearance_feature(frame_bgr: np.ndarray, box, use_deep: bool = True, precomputed_emb=None):
     """
     Extract illumination- & outfit-discriminative 2-part appearance descriptor (torso + legs):
       - CIE Lab (a*, b*) chrominance histogram
@@ -147,7 +175,9 @@ def extract_appearance_feature(frame_bgr: np.ndarray, box, use_deep: bool = True
     x1, y1 = max(0, x1), max(0, y1)
     x2, y2 = min(w_img, x2), min(h_img, y2)
     bw, bh = x2 - x1, y2 - y1
-    if bw < 16 or bh < 24:
+    min_bw = max(10, int(round(0.032 * w_img)))
+    min_bh = max(16, int(round(0.048 * h_img)))
+    if bw < min_bw or bh < min_bh:
         return None
 
     # Inner core horizontally (20%..80%) avoids background walls on sides
@@ -155,8 +185,8 @@ def extract_appearance_feature(frame_bgr: np.ndarray, box, use_deep: bool = True
     cx2 = x1 + int(0.80 * bw)
 
     # Low-mounted TurtleBot 4 camera: head occupies top ~32% unless cropped off top edge.
-    top_clipped = (y1 <= 10)
-    bottom_clipped = (y2 >= h_img - 12)
+    top_clipped = (y1 <= max(4, int(round(0.02 * h_img))))
+    bottom_clipped = (y2 >= h_img - max(5, int(round(0.024 * h_img))))
     if top_clipped and bottom_clipped:
         uy1 = y1 + int(0.05 * bh)
         uy2 = y1 + int(0.42 * bh)
@@ -192,7 +222,10 @@ def extract_appearance_feature(frame_bgr: np.ndarray, box, use_deep: bool = True
 
     u_ab, u_s, u_lh, u_l = _desc(upper)
     l_ab, l_s, l_lh, l_l = _desc(lower)
-    emb = extract_deep_embedding(frame_bgr, (x1, y1, x2, y2)) if use_deep else None
+    if precomputed_emb is not None:
+        emb = precomputed_emb
+    else:
+        emb = extract_deep_embedding(frame_bgr, (x1, y1, x2, y2)) if use_deep else None
 
     return {
         'upper': u_ab,

@@ -17,7 +17,7 @@ from nav2_common.launch import RewrittenYaml
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_MAP = str(REPO_DIR / 'maps' / 'lab_clean.yaml')
-DEFAULT_PARAMS = '/opt/ros/humble/share/turtlebot4_navigation/config/localization.yaml'
+DEFAULT_PARAMS = str(REPO_DIR / 'config' / 'amcl_real.yaml')
 
 
 def generate_launch_description():
@@ -30,7 +30,7 @@ def generate_launch_description():
         param_rewrites={
             'use_sim_time': 'False',
             'yaml_filename': map_yaml,
-            'transform_tolerance': '3.0',
+            'transform_tolerance': '2.0',
         },
         convert_types=True,
     )

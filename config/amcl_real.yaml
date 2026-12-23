@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+# Tuned Real-Robot AMCL + Map Server config for TurtleBot 4 (Create 3 + RPLiDAR A1)
+# Specifically tuned to prevent longitudinal drift in long featureless corridors
+# and heading jitter ("weaving") before/inside 90-degree corners.
+
+amcl:
+  ros__parameters:
+    use_sim_time: False
+    base_frame_id: "base_link"
+    odom_frame_id: "odom"
+    global_frame_id: "map"
+    scan_topic: "scan"
+    robot_model_type: "nav2_amcl::DifferentialMotionModel"
+
+    # Tight odometry noise model matching real Create 3 wheel odometry:
+    # prevents particle cloud from spreading along featureless corridors or jittering yaw.
+    alpha1: 0.08
+    alpha2: 0.06
+    alpha3: 0.08
+    alpha4: 0.06
+    alpha5: 0.06
+
+    # Sharp laser matching (RPLiDAR A1: 0.15m .. 12.0m) without CPU overload
+    laser_model_type: "likelihood_field"
+    laser_min_range: 0.15
+    laser_max_range: 12.0
+    laser_likelihood_max_dist: 2.0
+    max_beams: 90
+    z_hit: 0.85
+    z_short: 0.025
+    z_max: 0.025
+    z_rand: 0.10
+    sigma_hit: 0.10
+    lambda_short: 0.1
+    do_beamskip: false
+    beam_skip_distance: 0.5
+    beam_skip_threshold: 0.3
+    beam_skip_error_threshold: 0.9
+
+    # Frequent, smooth updates — especially responsive during 90-deg corner turns
+    min_particles: 300
+    max_particles: 1000
+    pf_err: 0.05
+    pf_z: 0.99
+    resample_interval: 2
+    recovery_alpha_fast: 0.0
+    recovery_alpha_slow: 0.0
+    update_min_d: 0.12
+    update_min_a: 0.10
+    transform_tolerance: 2.0
+    tf_broadcast: true
+    save_pose_rate: 0.5
+
+map_server:
+  ros__parameters:
+    use_sim_time: False
+    yaml_filename: ""
+    frame_id: "map"
+    topic_name: "map"
+
+map_saver:
+  ros__parameters:
+    use_sim_time: False
+    save_map_timeout: 5.0
+    free_thresh_default: 0.25
+    occupied_thresh_default: 0.65
+    map_subscribe_transient_local: True

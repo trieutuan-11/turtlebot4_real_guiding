@@ -31,6 +31,12 @@ import os
 import sys
 import time
 
+os.environ.setdefault('OMP_NUM_THREADS', '1')
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+os.environ.setdefault('MKL_NUM_THREADS', '1')
+os.environ.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
+os.environ.setdefault('GOMP_SPINCOUNT', '0')
+
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
@@ -124,6 +130,7 @@ class AdaptiveSpeedSupervisor(Node):
         self.nearby_leg_angle = math.pi
         self.nearby_leg_type = 'NONE'
         self.last_tracker_status_mono = 0.0
+        self._last_offline_warn_mono = 0.0
         self.front_obs_dist = 10.0
         self.min_surround_dist = 10.0
 
@@ -318,6 +325,11 @@ class AdaptiveSpeedSupervisor(Node):
                 tf = self.tf_buffer.lookup_transform('base_link', msg.header.frame_id, Time())
                 self.lidar_tyaw = euler_from_quaternion(tf.transform.rotation)
                 self.tf_resolved = True
+                # Static sensor mount TF is resolved -> release /tf & /tf_static subscriptions to save CPU
+                if self.tf_listener is not None:
+                    self.tf_listener.unregister()
+                    self.tf_listener.unregister = lambda: None
+                    self.tf_listener = None
             except Exception:
                 pass
 
@@ -546,6 +558,18 @@ class AdaptiveSpeedSupervisor(Node):
 
         # 1. Handle unlocked / no tracker state
         if (not tracker_fresh) or self.tracker_mode == 'WAITING_LOCK':
+            if not tracker_fresh:
+                had_tracker = (self.last_human_rx_mono > 0.0) or (self.last_tracker_status_mono > 0.0)
+                if had_tracker:
+                    self.tracker_mode = 'TRACKER_OFFLINE'
+                    if (now - getattr(self, '_last_offline_warn_mono', 0.0)) >= 5.0:
+                        self._last_offline_warn_mono = now
+                        self.get_logger().warn(
+                            '[TRACKER] Mat tin hieu tu Module 6 (fused_human_tracker) > 1.2s -> '
+                            'Khoa an toan IDLE_WAIT_LOCK (TRACKER_OFFLINE)!'
+                        )
+                else:
+                    self.tracker_mode = 'WAITING_TRACKER'
             self.waiting_for_resume = False
             self.require_cam_resume = False
             self.lost_since_mono = None
@@ -770,6 +794,13 @@ class AdaptiveSpeedSupervisor(Node):
 
     def destroy_node(self):
         self._stop_align_rotation()
+        try:
+            if getattr(self, 'tf_listener', None) is not None:
+                self.tf_listener.unregister()
+                self.tf_listener.unregister = lambda: None
+                self.tf_listener = None
+        except Exception:
+            pass
         try:
             self.pub_hold_nav.publish(Bool(data=False))
         except Exception:

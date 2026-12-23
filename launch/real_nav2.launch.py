@@ -22,6 +22,7 @@ from nav2_common.launch import RewrittenYaml
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_PARAMS = str(REPO_DIR / 'config' / 'nav2_real.yaml')
+DEFAULT_BT_XML = str(REPO_DIR / 'config' / 'guiding_nav_to_pose.xml')
 CMD_VEL_MUX_SCRIPT = str(REPO_DIR / 'scripts' / 'cmd_vel_mux.py')
 
 
@@ -31,7 +32,10 @@ def generate_launch_description():
     configured_params = RewrittenYaml(
         source_file=params_file,
         root_key='',
-        param_rewrites={'use_sim_time': 'False'},
+        param_rewrites={
+            'use_sim_time': 'False',
+            'default_nav_to_pose_bt_xml': DEFAULT_BT_XML,
+        },
         convert_types=True,
     )
 
