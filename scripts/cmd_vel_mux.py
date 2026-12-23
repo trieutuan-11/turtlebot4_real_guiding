@@ -47,7 +47,8 @@ class CmdVelMux(Node):
         self.stationary_clear_delay_sec = 1.0
         self.stationary_clear_period_sec = 2.0
 
-        self.pub_out = self.create_publisher(Twist, '/cmd_vel', 10)
+        # Depth 1: never queue stale commands for the Create 3 (a backlog replays them ~1 s late)
+        self.pub_out = self.create_publisher(Twist, '/cmd_vel', 1)
         self.sub_align = self.create_subscription(Twist, '/cmd_vel_align', self._on_align, 10)
         self.sub_nav = self.create_subscription(Twist, '/cmd_vel_nav_out', self._on_nav, 10)
         self.sub_hold = self.create_subscription(Bool, '/cmd_vel_mux/hold_nav', self._on_hold_nav, 10)
