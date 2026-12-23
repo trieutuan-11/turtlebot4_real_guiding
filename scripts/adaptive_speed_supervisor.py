@@ -744,7 +744,7 @@ class AdaptiveSpeedSupervisor(Node):
             self.goal_active
             and (not self.aligning_camera)
             and (self.last_cmd_v <= 0.01)
-            and (self.fsm_state in ('WAIT_RECONFIRM', 'WAIT_HUMAN_LOST', 'WAIT_HUMAN_STOPPED', 'FRONT_YIELD', 'IDLE_WAIT_LOCK'))
+            and (self.fsm_state in ('WAIT_RECONFIRM', 'WAIT_HUMAN_LOST', 'WAIT_HUMAN_STOPPED', 'FRONT_YIELD', 'IDLE_WAIT_LOCK', 'GUIDING'))
         )
         self.pub_hold_nav.publish(Bool(data=bool(hold_nav)))
         t_rel = now - self.start_mono

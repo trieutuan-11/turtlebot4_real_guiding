@@ -27,6 +27,9 @@ try:
 except Exception:
     HAS_CLEAR_COSTMAP = False
 
+CREATE3_WHEEL_BASE_M = 0.233
+CREATE3_MAX_WHEEL_MPS = 0.30
+
 
 class CmdVelMux(Node):
     def __init__(self):
@@ -115,6 +118,13 @@ class CmdVelMux(Node):
             return  # Yield exclusively to ALIGN_CAMERA rotation
         if self.hold_nav and (now - self.last_hold_mono) <= self.hold_timeout_sec:
             return  # Drop Nav2 in-place rotation while supervisor is holding at WAIT_*
+        # Create 3 caps each wheel at 0.306 m/s: scale v and w together so the base drives the
+        # curvature Nav2 asked for instead of clipping the outer wheel and running wide in turns.
+        peak_wheel = abs(msg.linear.x) + abs(msg.angular.z) * 0.5 * CREATE3_WHEEL_BASE_M
+        if peak_wheel > CREATE3_MAX_WHEEL_MPS:
+            k = CREATE3_MAX_WHEEL_MPS / peak_wheel
+            msg.linear.x *= k
+            msg.angular.z *= k
         self._mark_cmd_motion(msg, now)
         self.pub_out.publish(msg)
 
